@@ -48,7 +48,7 @@ def listing(monkeypatch):
 def test_every_realcost_field_is_a_column(listing):
     row = listing.iloc[0]
     assert (row["estimated_monthly_payment"], row["principal_and_interest_monthly"], row["property_tax_monthly"],
-            row["home_insurance_monthly"], row["hoa_monthly"], row["mortgage_insurance_monthly"]) == (
+            row["monthly_home_insurance"], row["hoa_monthly"], row["mortgage_insurance_monthly"]) == (
         3636, 2415, 639, 582, 0, 0)
     assert (row["mortgage_rate"], row["loan_type"], row["loan_term_years"]) == (6.16, "30-year fixed", 30)
     assert (row["loan_amount"], row["down_payment"], row["closing_cost"], row["due_at_close"]) == (

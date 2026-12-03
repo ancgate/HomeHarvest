@@ -26,10 +26,10 @@ import time
 from pathlib import Path
 from typing import Iterable
 
-import requests
+from urllib.parse import urlencode
 
 from .core.client import limiter_for
-from .exceptions import OverpassError
+from .exceptions import NetworkError, OverpassError
 
 DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 #: Generic, identifies the library only (no personal details are sent).
@@ -51,8 +51,7 @@ class OverpassClient:
 
     def __init__(self, url: str | None = None, *, cache_dir: Path | str | None | bool = True,
                  cache_ttl: float = CACHE_TTL_SECONDS, queries_per_second: float = 1.0, max_attempts: int = 6,
-                 timeout: float = 180.0, user_agent: str | None = None, session: requests.Session | None = None,
-                 sleep=None):
+                 timeout: float = 180.0, user_agent: str | None = None, session=None, sleep=None):
         self.url = url or os.environ.get("HOMEHARVEST_OVERPASS_URL") or DEFAULT_OVERPASS_URL
         if cache_dir is True:
             cache_dir = default_cache_dir()
@@ -68,7 +67,8 @@ class OverpassClient:
         self.http_requests = 0
 
     def sleep(self, seconds: float) -> None:
-        (self._sleep or time.sleep)(seconds)
+        from .core.scrapers.runtime import sleep as runtime_sleep
+        (self._sleep or runtime_sleep)(seconds)
 
     # -- cache -----------------------------------------------------------------
     def _cache_path(self, ql: str) -> Path | None:
@@ -107,16 +107,29 @@ class OverpassClient:
         if cached is not None:
             return cached
 
-        session = self.session or requests.Session()
+        #: upstream's HTTP layer (httpx2, or JavaScript fetch under Pyodide); tests pass a fake session
+        session = self.session
+        owned = None
+        if session is None:
+            from .core.scrapers.http import HttpClient
+            session = owned = HttpClient(timeout=self.timeout, max_in_flight=1)
+        try:
+            return self._query(ql, session)
+        finally:
+            if owned is not None:
+                owned.close()
+
+    def _query(self, ql: str, session) -> dict:
         last_error = "no attempt made"
         for attempt in range(1, self.max_attempts + 1):
             self.limiter.wait(self.queries_per_second)
             retry_after = None
             try:
                 self.http_requests += 1
-                response = session.post(self.url, data={"data": ql}, headers={"User-Agent": self.user_agent},
-                                        timeout=self.timeout)
-            except (requests.ConnectionError, requests.Timeout) as exc:
+                response = session.post(self.url, data=urlencode({"data": ql}),
+                                        headers={"User-Agent": self.user_agent,
+                                                 "Content-Type": "application/x-www-form-urlencoded"})
+            except NetworkError as exc:
                 last_error = f"network error: {exc}"
             else:
                 status = response.status_code

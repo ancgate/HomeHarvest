@@ -23,6 +23,38 @@ if TYPE_CHECKING:
 
 __version__ = "2.1.0"  #: keep in sync with pyproject.toml
 
+from ._context import SEARCH_STATS  # noqa: E402  (fork: completeness stats for tracking)
+
+#: Fork modules, loaded on first use (several need pandas, which upstream keeps out of `import homeharvest`)
+_LAZY = {
+    "features": ("FeatureMatcher", "FeatureDefinition", "filter_properties", "list_features", "match_property",
+                 "register_feature"),
+    "maps": ("to_osm_map", "to_google_maps", "to_kml", "to_google_my_maps_csv", "to_geojson", "export_map",
+             "generate_map", "cluster_properties"),
+    "locations": ("get_states", "get_state", "get_counties", "get_cities", "get_zip_codes",
+                  "get_location_hierarchy", "aggregate_locations", "add_place_types"),
+    "nearby": ("add_nearby", "list_aspects"),
+    "tracking": ("track", "get_changes", "get_history", "get_listings", "get_runs", "export_changes",
+                 "map_changes", "TrackResult"),
+    "mortgage": ("estimate_payment", "simulate", "amortization_schedule", "estimate_from_listing",
+                 "add_payment_estimates", "principal_and_interest", "PaymentEstimate"),
+}
+_LAZY_NAMES = {name: module for module, names in _LAZY.items() for name in names}
+
+
+def __getattr__(name: str):
+    module = _LAZY_NAMES.get(name)
+    if module is None:
+        raise AttributeError(f"module 'homeharvest' has no attribute {name!r}")
+    import importlib
+    value = getattr(importlib.import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_NAMES))
+
 
 def _to_date_string(value, name: str) -> str | None:
     """Accept date / datetime / 'YYYY-MM-DD' string and return 'YYYY-MM-DD'."""
@@ -53,7 +85,7 @@ def scrape_property(
     foreclosure: bool = None,
     extra_property_data: bool = False,
     exclude_pending: bool = False,
-    limit: int = 10000,
+    limit: int | None = 10000,
     offset: int = 0,
     # New date/time filtering parameters
     past_hours: int | timedelta = None,
@@ -82,6 +114,20 @@ def scrape_property(
     open_house: bool = None,
     open_house_from: datetime | date | str = None,
     open_house_to: datetime | date | str = None,
+    # --- fork additions ---
+    mls_status: str | list[str] = None,
+    features: str | list[str] = None,
+    nearby: str | list[str] = None,
+    keywords: str | list[str] = None,
+    match_mode: str = "any",
+    include_property_history: bool = False,
+    include_environmental_risk: bool = False,
+    include_insurance: bool = False,
+    include_market_stats: bool = False,
+    requests_per_second: float = None,
+    near: dict | list | str = None,
+    far_from: dict | list | str = None,
+    overpass_url: str = None,
 ) -> Union[pd.DataFrame, list[dict], list[Property]]:
     """
     Get US property data (for sale, sold, pending, rentals, open houses, agent contacts)
@@ -144,6 +190,28 @@ def scrape_property(
         Sequential mode will stop paginating as soon as time-based filters indicate no more matches are possible.
 
     Note: past_days and past_hours also accept timedelta objects for more Pythonic usage.
+
+    Fork additions (ancgate/HomeHarvest):
+    :param limit: None (or more than 10,000) collects every match: searches past the API's 10,000 results are
+        split by listing type, then price bands (for sale / rent / pending) or sold-date ranges (sold).
+    :param mls_status: Keep listings whose MLS status contains any of these values (case-insensitive),
+        e.g. ["expired", "withdrawn"] with listing_type="off_market".
+    :param features: Named listing features matched on tags, details and description, e.g. ["cul_de_sac",
+        "likely_cul_de_sac", "corner_lot"] (see homeharvest.list_features()).
+    :param nearby: Land categories, e.g. ["lakefront", "hunting", "undeveloped"].
+    :param keywords: Free text, e.g. ["cul de sac", "seawall"].
+    :param match_mode: "any" (default) or "all" terms within each of features / nearby / keywords (groups AND-ed).
+    :param include_property_history: Shortcut for extra_property_data=True (property history, original list
+        price, buyer's agent, median rent, insurance and tax rates).
+    :param include_environmental_risk: Flood / fire / heat / wind / air risk, FEMA zone, noise (own requests).
+    :param include_insurance: Realtor.com's whole monthly payment card: P&I, tax, insurance, HOA, PMI, total,
+        rate, loan, down payment, closing cost, due at close, flood/fire insurance quotes (own requests).
+    :param include_market_stats: Rent estimate and neighborhood / ZIP medians (own requests).
+    :param requests_per_second: Optional steady rate limit for every request in the process (e.g. 1.5 for big
+        crawls). None (default) keeps upstream's behavior: at most 4 requests in flight, 429s pause everyone.
+    :param near / far_from: Real distances to OpenStreetMap features, e.g. near={"cul_de_sac": "300 ft"},
+        far_from={"power_line": 500}. Adds <aspect>_ft / <aspect>_name columns (see homeharvest.list_aspects()).
+    :param overpass_url: Another Overpass API endpoint (also HOMEHARVEST_OVERPASS_URL).
     """
     validate_input(listing_type)
     validate_limit(limit)
@@ -153,6 +221,18 @@ def scrape_property(
         price_min, price_max, lot_sqft_min, lot_sqft_max, year_built_min, year_built_max
     )
     validate_sort(sort_by, sort_direction)
+
+    #: fork options: validated up front so mistakes fail before any request
+    from .features import FeatureMatcher
+    from .nearby import normalize_proximity, nearby_columns
+    if isinstance(mls_status, str):
+        mls_status = [mls_status]
+    if requests_per_second is not None and requests_per_second < 0:
+        raise ValueError("requests_per_second must be positive, or None to disable the rate limit.")
+    feature_matcher = FeatureMatcher(features=features, nearby=nearby, keywords=keywords, match_mode=match_mode)
+    proximity_columns = nearby_columns({**normalize_proximity(near, "near"), **normalize_proximity(far_from, "far_from")})
+    if include_property_history:
+        extra_property_data = True
     if return_type.lower() == ReturnType.pandas.value:
         _pandas()  #: fail before searching if pandas isn't installed (it's optional under Pyodide)
 
@@ -248,15 +328,33 @@ def scrape_property(
         open_house=open_house,
         open_house_from=converted_open_house_from,
         open_house_to=converted_open_house_to,
+        # fork additions
+        mls_status=mls_status,
+        features=feature_matcher.features or None,
+        nearby=feature_matcher.nearby or None,
+        keywords=feature_matcher.keywords or None,
+        match_mode=match_mode,
+        include_environmental_risk=include_environmental_risk,
+        include_insurance=include_insurance,
+        include_market_stats=include_market_stats,
+        requests_per_second=requests_per_second,
+        near=near,
+        far_from=far_from,
+        overpass_url=overpass_url,
     )
 
     site = RealtorScraper(scraper_input)
     results = site.search()
+    if (stats_sink := SEARCH_STATS.get()) is not None:  #: fork: completeness report for tracking
+        stats_sink.update(site.stats)
 
     if scraper_input.return_type != ReturnType.pandas:
         return results
 
-    properties_df = properties_to_dataframe(results)
+    extra_groups = [group for group, on in (
+        ("features", feature_matcher.active), ("environmental_risk", include_environmental_risk),
+        ("insurance", include_insurance), ("market_stats", include_market_stats)) if on]
+    properties_df = properties_to_dataframe(results, extra_groups, proximity_columns)
     if properties_df.empty:
         return properties_df
 

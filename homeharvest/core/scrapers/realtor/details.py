@@ -1,9 +1,9 @@
 """
-Parsing and merging of opt-in property detail enrichment.
+Parsing and merging of the fork's opt-in property detail enrichment.
 
 The scraper fetches extra ``home(property_id: ...)`` data only when the user asks for it
-(``include_property_history``, ``include_environmental_risk``, ``include_insurance``,
-``include_market_stats``). This module turns that raw GraphQL data into the pydantic models
+(``include_environmental_risk``, ``include_insurance``, ``include_market_stats``). Property history,
+buyer's agent and median rent come from upstream's ``extra_property_data``. This module turns that raw GraphQL data into the pydantic models
 in :mod:`homeharvest.core.scrapers.models` and merges it into search results.
 """
 
@@ -20,10 +20,8 @@ from ..models import (
     InsuranceQuote,
     MarketStats,
     Property,
-    PropertyHistoryEvent,
     RiskFactor,
 )
-from .processors import apply_buyers
 
 
 def _to_int(value: Any) -> int | None:
@@ -56,54 +54,6 @@ def _parse_datetime(value: Any) -> datetime | None:
             return datetime.strptime(str(value)[:10], "%Y-%m-%d")
         except ValueError:
             return None
-
-
-# ---------------------------------------------------------------------------
-# Property history (+ price changes)
-# ---------------------------------------------------------------------------
-
-_LISTED_EVENTS = ("listed", "relisted", "listing")
-
-
-def parse_property_history(history: list[dict] | None) -> list[PropertyHistoryEvent] | None:
-    if not history:
-        return None
-    events = []
-    for event in history:
-        if not isinstance(event, dict):
-            continue
-        events.append(
-            PropertyHistoryEvent(
-                date=_parse_datetime(event.get("date")),
-                event_name=event.get("event_name"),
-                price=_to_int(event.get("price")),
-                price_change=_to_int(event.get("price_change")),
-                price_sqft=_to_float(event.get("price_sqft")),
-                source_name=event.get("source_name"),
-                source_listing_id=event.get("source_listing_id"),
-                status=event.get("status"),
-            )
-        )
-    # Most recent first (Realtor.com's own ordering, made explicit). Undated events sort last.
-    events.sort(key=lambda e: e.date.replace(tzinfo=None) if e.date else datetime.min, reverse=True)
-    return events or None
-
-
-def derive_original_list_price(events: list[PropertyHistoryEvent] | None) -> int | None:
-    """Price of the most recent "Listed" event, i.e. the price the current listing started at.
-
-    History is most-recent-first; walk it until we hit a listing event. A Sold event before
-    reaching one means the property is not currently listed from that sale onward.
-    """
-    if not events:
-        return None
-    for event in events:
-        name = (event.event_name or "").lower()
-        if any(name.startswith(prefix) for prefix in _LISTED_EVENTS) and event.price:
-            return event.price
-        if name.startswith("sold"):
-            return None
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -293,14 +243,6 @@ def apply_details_to_property(prop: Property, detail: dict, include: set[str]) -
     if not detail:
         return prop
 
-    if "property_history" in include:
-        events = parse_property_history(detail.get("property_history"))
-        prop.property_history = events
-        prop.original_list_price = derive_original_list_price(events)
-        prop.last_price_change_amount = _to_int(detail.get("last_price_change_amount"))
-        prop.last_price_change_date = _parse_datetime(detail.get("last_price_change_date"))
-        prop.advertisers = apply_buyers(prop.advertisers, detail.get("buyers"))
-
     if "environmental_risk" in include:
         prop.environmental_risk = parse_environmental_risk(detail.get("local"))
 
@@ -309,6 +251,12 @@ def apply_details_to_property(prop: Property, detail: dict, include: set[str]) -
 
     if "market_stats" in include:
         prop.market_stats = parse_market_stats(detail)
+        stats = prop.market_stats
+        #: also fill upstream's own median-rent fields (set by extra_property_data) when they're empty
+        if stats and stats.neighborhood and prop.neighborhood_median_rent is None:
+            prop.neighborhood_median_rent = _to_int(stats.neighborhood.median_rent_price)
+        if stats and stats.zip_code and prop.zip_median_rent is None:
+            prop.zip_median_rent = _to_int(stats.zip_code.median_rent_price)
 
     return prop
 

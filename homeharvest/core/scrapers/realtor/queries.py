@@ -352,3 +352,169 @@ SEARCH_SUGGESTIONS_QUERY = """query Search_suggestions($searchInput: SearchSugge
     original_string
   }
 }"""
+
+
+# ---------------------------------------------------------------------------
+# Fork: opt-in property detail enrichment
+#
+# These selections are only requested when the matching include_* flag is set
+# on scrape_property(). They are fetched with aliased `home(property_id: ...)`
+# queries in small batches, so the main search query is never affected.
+# ---------------------------------------------------------------------------
+
+_INSURANCE_QUOTE_FIELDS = """
+    provider_name
+    provider_url
+    price
+    min_price
+    max_price
+    home_coverage
+    contents_coverage
+    expires
+"""
+
+_HOUSING_MARKET_FIELDS = """
+    geo_statistics {
+        housing_market {
+            median_rent_price
+            median_listing_price
+            median_sold_price
+            median_price_per_sqft
+            median_days_on_market
+        }
+    }
+"""
+
+#: Homeowner's insurance estimate + flood/fire insurance quotes (issue #121)
+DETAIL_INSURANCE_FIELDS = """
+    mortgage {
+        insurance_rate
+        property_tax_rate
+        due_at_close
+        closing_cost
+        closing_cost_rate
+        average_rates {
+            rate
+            loan_type { loan_id term display_name is_fixed is_va_loan }
+        }
+        estimate {
+            monthly_payment
+            total_payment
+            loan_amount
+            down_payment
+            average_rate {
+                rate
+                loan_type { loan_id term display_name is_fixed is_va_loan }
+            }
+            monthly_payment_details {
+                type
+                amount
+                display_name
+            }
+        }
+    }
+    local {
+        flood {
+            insurance_requirement
+            insurance_rates { %s }
+        }
+        wildfire {
+            insurance_rates { %s }
+        }
+    }
+""" % (_INSURANCE_QUOTE_FIELDS, _INSURANCE_QUOTE_FIELDS)
+
+#: Rent estimate + neighborhood / ZIP medians (issue #137)
+DETAIL_MARKET_STATS_FIELDS = """
+    rent_amount_model {
+        value
+        value_low
+        value_high
+    }
+    location {
+        neighborhoods {
+            name
+            %s
+        }
+        postal_code {
+            postal_code
+            %s
+        }
+    }
+""" % (_HOUSING_MARKET_FIELDS, _HOUSING_MARKET_FIELDS)
+
+
+#: First Street flood / fire / heat / wind / air risk factors and noise score
+DETAIL_ENVIRONMENTAL_RISK_FIELDS = """
+    local {
+        flood {
+            flood_factor_score
+            flood_factor_severity
+            flood_trend
+            fema_zone
+            insurance_requirement
+            environmental_risk
+            firststreet_url
+        }
+        wildfire {
+            fire_factor_score
+            fire_factor_severity
+            fire_trend
+            firststreet_url
+        }
+        heat {
+            heat_factor_score
+            heat_factor_severity
+            heat_trend
+            firststreet_url
+        }
+        wind {
+            wind_factor_score
+            wind_factor_severity
+            wind_trend
+            firststreet_url
+        }
+        air {
+            air_factor_score
+            air_factor_severity
+            air_trend
+            firststreet_url
+        }
+        noise {
+            score
+            noise_categories { type text }
+        }
+    }
+"""
+
+
+#: Fragment name used by the fork's opt-in detail query
+OPT_IN_FRAGMENT_NAME = "HomeOptInData"
+
+
+def build_property_details_query(property_ids: list[str], selections: list[str]) -> str:
+    """One GraphQL document fetching the opt-in selections for many homes.
+
+    Each home is aliased ``home_<property_id>`` and shares one named fragment, which keeps the
+    request small (the API rejects large queries: "token limit reached").
+    """
+    body = "\n".join(selections)
+    homes = " ".join(f'home_{pid}: home(property_id: "{pid}") {{ ...{OPT_IN_FRAGMENT_NAME} }}' for pid in property_ids)
+    return f"query GetPropertyDetails {{ {homes} }} fragment {OPT_IN_FRAGMENT_NAME} on Home {{ property_id {body} }}"
+
+
+#: Realtor.com aggregations used by homeharvest.locations (county / city / postal_code lists)
+LOCATION_AGGREGATE_FIELDS = ("county", "city", "postal_code")
+
+
+def build_location_aggregates_query(fields: list[str], statuses: list[str], size: int) -> str:
+    for field in fields:
+        if field not in LOCATION_AGGREGATE_FIELDS:
+            raise ValueError(f"Unsupported aggregate field {field!r}")
+    status_param = f"status: [{', '.join(statuses)}]" if statuses else ""
+    return (
+        "query GetLocationAggregates($search_location: SearchLocation) { "
+        "home_search(query: { search_location: $search_location %s } limit: 1 "
+        "aggregate: { field: [%s], size: %d }) { total aggregation } }"
+        % (status_param, ", ".join(fields), int(size))
+    )

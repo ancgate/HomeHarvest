@@ -109,17 +109,18 @@ def test_split_search_respects_limit(fake_api):
 # Issue #134 - buyer's agent for sold listings
 # ---------------------------------------------------------------------------
 
-def test_buyer_agent_columns_from_advertisers(fake_api):
-    advertisers = [
-        {"type": "seller", "name": "Sally Seller", "fulfillment_id": "11", "email": "s@x.com",
-         "office": {"name": "Listing Realty", "fulfillment_id": "21"}, "broker": {"name": "List Brokers"}},
-        {"type": "buyer", "name": "Bob Buyer", "fulfillment_id": "12", "email": "b@x.com",
-         "phones": [{"number": "555-0100", "type": "Mobile", "primary": True, "ext": None}],
-         "office": {"name": "Buyer Realty", "fulfillment_id": "22"}, "broker": {"name": "Buy Brokers"}},
-    ]
-    fake_api(homes=[make_home("9", "sold", sold_days_ago=5, advertisers=advertisers)])
+def test_buyer_agent_columns_from_upstream_extra_details(fake_api):
+    """#134 is upstream's now: the buyer's agent comes from home.buyers (extra_property_data /
+    include_property_history), which upstream verified live."""
+    advertisers = [{"type": "seller", "name": "Sally Seller", "fulfillment_id": "11", "email": "s@x.com",
+                    "office": {"name": "Listing Realty", "fulfillment_id": "21"}, "broker": {"name": "List Brokers"}}]
+    buyers = [{"type": "buyer", "name": "Bob Buyer", "fulfillment_id": "12", "email": "b@x.com",
+               "phones": [{"number": "555-0100", "type": "Mobile", "primary": True, "ext": None}],
+               "office": {"name": "Buyer Realty", "fulfillment_id": "22"}, "broker": {"name": "Buy Brokers"}}]
+    fake_api(homes=[make_home("9", "sold", sold_days_ago=5, advertisers=advertisers)],
+             details={"9": {"property_id": "9", "buyers": buyers}})
 
-    df = scrape_property(location="Lehigh Acres, FL", listing_type="sold")
+    df = scrape_property(location="Lehigh Acres, FL", listing_type="sold", include_property_history=True)
 
     row = df.iloc[0]
     assert row["agent_name"] == "Sally Seller"
@@ -128,7 +129,8 @@ def test_buyer_agent_columns_from_advertisers(fake_api):
     assert row["buyer_broker_name"] == "Buy Brokers"
     assert row["buyer_office_name"] == "Buyer Realty"
 
-    props = scrape_property(location="Lehigh Acres, FL", listing_type="sold", return_type="pydantic")
+    props = scrape_property(location="Lehigh Acres, FL", listing_type="sold", return_type="pydantic",
+                            include_property_history=True)
     assert props[0].advertisers.buyer_agent.name == "Bob Buyer"
 
 
@@ -215,16 +217,16 @@ def test_include_insurance_and_market_stats(fake_api):
                          include_insurance=True, include_market_stats=True)
 
     row = df.iloc[0]
-    assert row["home_insurance_monthly"] == 175
+    assert row["monthly_home_insurance"] == 175
     assert row["insurance_rate"] == pytest.approx(0.0042)
     assert row["estimated_monthly_payment"] == 2350
     assert row["property_tax_monthly"] == 248
     assert row["flood_insurance_requirement"] == "Flood insurance is not required"
     assert row["flood_insurance_quotes"][0]["provider_name"] == "Neptune"
     assert row["estimated_rent"] == 2100
-    assert row["neighborhood_median_rent_price"] == 1412
+    assert row["neighborhood_median_rent"] == 1412   # upstream column, filled by include_market_stats
     assert row["neighborhood_median_listing_price"] == 249900
-    assert row["zip_median_rent_price"] == 1500
+    assert row["zip_median_rent"] == 1500
 
     (details_query,) = api.queries("GetPropertyDetails")
     assert "monthly_payment_details" in details_query and "median_rent_price" in details_query
@@ -234,7 +236,7 @@ def test_include_insurance_and_market_stats(fake_api):
 def test_optional_columns_absent_unless_requested(fake_api):
     api = fake_api(homes=[make_home("1")])
     df = scrape_property(location="Lehigh Acres, FL", listing_type="for_sale")
-    assert "home_insurance_monthly" not in df.columns
+    assert "estimated_monthly_payment" not in df.columns
     assert "estimated_rent" not in df.columns
     assert api.queries("GetPropertyDetails") == []
 
@@ -254,7 +256,7 @@ def test_details_are_batched(fake_api, monkeypatch):
     api = fake_api(homes=homes, details={str(i): {"property_id": str(i)} for i in range(1, 61)})
     scrape_property(location="Lehigh Acres, FL", listing_type="for_sale", include_insurance=True)
     batches = api.queries("GetPropertyDetails")
-    assert len(batches) == 3  # 60 homes / 25 per batch
+    assert len(batches) == 3  # 60 homes / 20 per batch
 
 
 def test_detail_query_errors_warn_but_keep_results(fake_api):
@@ -266,8 +268,8 @@ def test_detail_query_errors_warn_but_keep_results(fake_api):
         df = scrape_property(location="Lehigh Acres, FL", listing_type="for_sale", include_insurance=True)
 
     assert len(df) == 1
-    assert pd.isna(df.iloc[0]["home_insurance_monthly"])
-    assert any("extra property details" in str(w.message) for w in caught)
+    assert pd.isna(df.iloc[0]["estimated_monthly_payment"])
+    assert any("Could not fetch the include_* details" in str(w.message) for w in caught)
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +287,6 @@ def test_single_address_search_is_enriched(fake_api):
     api = fake_api(homes=[make_home("1")], location=ADDRESS_LOCATION, details={"1": INSURANCE_DETAIL})
     df = scrape_property(location="100 Main St, Lehigh Acres, FL 33971", include_insurance=True)
     assert len(df) == 1
-    assert df.iloc[0]["home_insurance_monthly"] == 175
+    assert df.iloc[0]["monthly_home_insurance"] == 175
     assert len(api.queries("GetHomeDetails")) == 1
     assert api.schema_errors == []

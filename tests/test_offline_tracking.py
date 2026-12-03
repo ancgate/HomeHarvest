@@ -7,7 +7,7 @@ import pytest
 
 from homeharvest import (export_changes, get_changes, get_history, get_listings, get_runs, map_changes, track)
 from homeharvest.core.scrapers.realtor import RealtorScraper
-from homeharvest.exceptions import BlockedError
+from homeharvest.exceptions import AuthenticationError
 
 from .fakes import FakeRealtorAPI, make_home
 
@@ -88,7 +88,7 @@ def test_interrupted_run_resumes_and_matches_an_uninterrupted_one(monkeypatch, t
     api.set(week2())
     clean = track("w", location="Lehigh Acres, FL", listing_type=TYPES, db=clean_db)
 
-    api.fail_on = ("sold", BlockedError("blocked", response=None))
+    api.fail_on = ("sold", AuthenticationError("blocked", response=None))
     stopped = track("w", location="Lehigh Acres, FL", listing_type=TYPES, db=broken_db)
     assert stopped.status == "blocked" and not stopped.finished
     assert stopped.chunks == {"for_sale": "done", "pending": "done"}
@@ -103,7 +103,7 @@ def test_interrupted_run_resumes_and_matches_an_uninterrupted_one(monkeypatch, t
 
 def test_new_run_instead_of_resuming(monkeypatch, db):
     api = Api(monkeypatch, week1())
-    api.fail_on = ("sold", BlockedError("blocked", response=None))
+    api.fail_on = ("sold", AuthenticationError("blocked", response=None))
     stopped = track("w", location="Lehigh Acres, FL", listing_type=TYPES, db=db)
     fresh = track("w", location="Lehigh Acres, FL", listing_type=TYPES, db=db, resume=False)
     assert fresh.run_id != stopped.run_id and not fresh.resumed and fresh.status == "done"
@@ -169,6 +169,16 @@ def test_details_only_for_new_or_changed(monkeypatch, db):
     api.set(week2())
     track("w", location="Lehigh Acres, FL", listing_type=["for_sale"], include_insurance=True, db=db)
     assert sorted(set(api.detail_ids)) == ["1", "2", "4", "6"]   # 3 is gone, nothing unchanged was fetched
+
+
+def test_property_history_comes_with_the_search(monkeypatch, db):
+    """include_property_history is upstream's extra_property_data: fetched with the search, for every listing."""
+    api = Api(monkeypatch, week1())
+    api.fake.details = {"1": {"property_id": "1", "property_history": [
+        {"date": "2024-01-02", "event_name": "Listed", "price": 120000, "source_name": "MLS"}]}}
+    result = track("w", location="Lehigh Acres, FL", listing_type=["for_sale"], include_property_history=True, db=db)
+    assert api.fake.queries("GetHomeDetails") and not api.detail_ids    # no opt-in detail requests
+    assert result.status == "done" and len(result.listings) == 4
 
 
 def test_split_by_zip_code(monkeypatch, db):
@@ -269,7 +279,7 @@ def test_cli_exit_codes(monkeypatch, tmp_path, capsys):
 
     db = str(tmp_path / "cli.db")
     api = Api(monkeypatch, week1())
-    api.fail_on = ("sold", BlockedError("blocked", response=None))
+    api.fail_on = ("sold", AuthenticationError("blocked", response=None))
     argv = ["w", "--location", "Lehigh Acres, FL", "--db", db, "--listing-type", "for_sale", "sold"]
     assert main(argv) == 1 and "run the same command again to resume" in capsys.readouterr().out
     assert main(argv) == 0 and "(resumed)" in capsys.readouterr().out

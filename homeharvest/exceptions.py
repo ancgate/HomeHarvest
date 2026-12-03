@@ -39,3 +39,7 @@ class NetworkError(OSError):
 
 class HTTPStatusError(NetworkError):
     """Raised when the data source keeps answering with a server error (5xx) after all retries."""
+
+
+class OverpassError(RuntimeError):
+    """Raised when the OpenStreetMap Overpass API keeps failing (overloaded, timeouts...). Fork addition."""

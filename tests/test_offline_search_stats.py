@@ -45,7 +45,8 @@ def test_complete_search(fake_api):
     fake_api(for_sale(8))
     df, stats = run(listing_type="for_sale")
     assert len(df) == 8
-    assert stats == {"location_found": True, "reported_total": 8, "capped": False, "truncated_by_limit": False}
+    assert stats == {"location_found": True, "reported_total": 8, "capped": False, "truncated_by_limit": False,
+                     "incomplete": False}
 
 
 def test_split_search_past_cap_is_complete(fake_api):

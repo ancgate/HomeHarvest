@@ -13,9 +13,11 @@ from .store import ListingStore
 #: Listing types tracked when listing_type isn't given. Off-market is left out: it covers every
 #: unlisted home and would make each run huge.
 DEFAULT_LISTING_TYPES = ["for_sale", "for_rent", "pending", "sold"]
-DETAIL_FLAGS = ("include_property_history", "include_environmental_risk", "include_insurance", "include_market_stats")
-_DETAIL_GROUPS = {"include_property_history": "property_history", "include_environmental_risk": "environmental_risk",
-                  "include_insurance": "insurance", "include_market_stats": "market_stats"}
+#: Fetched only for new or changed listings. include_property_history is not one of them: it is upstream's
+#: extra_property_data, which comes with the search itself (one extra request per 20 listings).
+DETAIL_FLAGS = ("include_environmental_risk", "include_insurance", "include_market_stats")
+_DETAIL_GROUPS = {"include_environmental_risk": "environmental_risk", "include_insurance": "insurance",
+                  "include_market_stats": "market_stats"}
 _NOT_ALLOWED = ("return_type", "limit", "offset", "location")
 
 
@@ -62,7 +64,7 @@ def _zip_chunks(location: str, listing_types: list[str], proxy: str | None) -> l
     from ..core.scrapers.realtor import RealtorScraper
     from ..locations import get_zip_codes
 
-    info = RealtorScraper(ScraperInput(location=location, listing_type=None, proxy=proxy))._get_location_info()
+    info = RealtorScraper(ScraperInput(location=location, listing_type=None, proxy=proxy)).handle_location()
     area_type = (info or {}).get("area_type")
     state = (info or {}).get("state_code")
     try:
@@ -155,7 +157,9 @@ def track(name: str, location: str, *, db: str = "homeharvest.db", split_by: str
     :param resume: Resume the watch's last run if it was interrupted (blocked, offline, Ctrl-C).
     :param reset: Forget this watch's history and start over.
     :param scrape_kwargs: Any scrape_property() filters (listing_type, property_type, price_min, features,
-        near, past_days, proxy, ...). include_* flags fetch extra data only for new or changed listings.
+        near, past_days, proxy, ...). include_environmental_risk / include_insurance / include_market_stats
+        fetch extra data only for new or changed listings; include_property_history (= extra_property_data)
+        applies to every listing in the search.
         return_type, limit and offset are not allowed: tracking always collects every match.
     """
     for key in _NOT_ALLOWED:
@@ -208,8 +212,8 @@ def track(name: str, location: str, *, db: str = "homeharvest.db", split_by: str
                 status = "interrupted"
                 break
             except Exception as exc:  # noqa: BLE001 - classified below
-                from ..exceptions import AuthenticationError, NetworkError
-                if isinstance(exc, AuthenticationError):   # includes BlockedError
+                from ..exceptions import AuthenticationError, NetworkError, RateLimitError
+                if isinstance(exc, (AuthenticationError, RateLimitError)):   # 403 / still rate limited
                     status = "blocked"
                     break
                 if isinstance(exc, NetworkError):

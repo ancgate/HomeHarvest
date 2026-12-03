@@ -259,6 +259,18 @@ class Property(BaseModel):
     photos: list[dict] | None = None  # Keep as dict for photo structure
     flags: HomeFlags | None = Field(None, description="Home flags for Listing/Property")
 
+    # --- fork additions -------------------------------------------------------------
+    # Keyword / feature matching (features=, nearby=, keywords= on scrape_property)
+    matched_features: list[str] | None = Field(None, description="Catalog features (e.g. cul_de_sac, lakefront) this listing matched")
+    matched_keywords: list[str] | None = Field(None, description="Free-text keywords this listing matched")
+    feature_evidence: dict[str, str] | None = Field(None, description="Why each feature/keyword matched (tag, description snippet, street, ...)")
+    # Opt-in data with its own requests (include_* flags on scrape_property)
+    environmental_risk: EnvironmentalRisk | None = Field(None, description="Flood, fire, heat, wind, air and noise risk (include_environmental_risk=True)")
+    insurance: InsuranceInfo | None = Field(None, description="Realtor.com's monthly payment card and flood/fire insurance quotes (include_insurance=True)")
+    market_stats: MarketStats | None = Field(None, description="Rent estimate and neighborhood/ZIP medians (include_market_stats=True)")
+    # Real distances to OpenStreetMap features (near= / far_from= / add_nearby)
+    nearby: dict[str, NearbyFeature] | None = Field(None, description="Nearest OpenStreetMap feature per aspect")
+
 
 # Specialized models for GraphQL types
 
@@ -400,3 +412,90 @@ class Unit(BaseModel):
     description: UnitDescription | None = None
     photos: list[dict] | None = None  # Keep as dict for photo structure
     list_price: int | None = None
+
+
+
+# --- fork additions -----------------------------------------------------------------
+
+class NearbyFeature(BaseModel):
+    distance_ft: int | None = Field(None, description="Distance in feet to the nearest feature; None if none within the search radius")
+    name: str | None = Field(None, description="OSM name (or ref) of the feature")
+    osm_type: str | None = None
+    osm_id: int | None = None
+    osm_url: str | None = None
+
+
+class RiskFactor(BaseModel):
+    score: int | None = Field(None, description="Risk factor score (First Street: 1 minimal .. 10 extreme)")
+    severity: str | None = Field(None, description="Human readable severity, e.g. Minimal, Moderate, Major, Severe, Extreme")
+    trend: str | None = None
+    report_url: str | None = Field(None, description="Link to the full risk report")
+
+
+class FloodRisk(RiskFactor):
+    fema_zone: list[str] | None = Field(None, description="FEMA flood zone(s)")
+    insurance_requirement: str | None = Field(None, description="Whether flood insurance is required/recommended")
+    environmental_risk: int | None = None
+
+
+class EnvironmentalRisk(BaseModel):
+    flood: FloodRisk | None = None
+    fire: RiskFactor | None = None
+    heat: RiskFactor | None = None
+    wind: RiskFactor | None = None
+    air: RiskFactor | None = None
+    noise_score: float | None = None
+    noise_categories: list[dict] | None = None
+
+
+class InsuranceQuote(BaseModel):
+    provider_name: str | None = None
+    provider_url: str | None = None
+    price: float | None = None
+    min_price: float | None = None
+    max_price: float | None = None
+    home_coverage: float | None = None
+    contents_coverage: float | None = None
+    expires: datetime | None = None
+
+
+class InsuranceInfo(BaseModel):
+    """Realtor.com's monthly payment ("RealCost") card, plus flood/fire insurance quotes."""
+    home_insurance_monthly: int | None = Field(None, description="Estimated monthly homeowner's insurance")
+    insurance_rate: float | None = Field(None, description="Yearly home insurance as a fraction of price")
+    property_tax_rate: float | None = Field(None, description="Yearly property tax as a fraction of price")
+    property_tax_monthly: int | None = None
+    hoa_monthly: int | None = None
+    mortgage_insurance_monthly: int | None = None
+    principal_and_interest_monthly: int | None = None
+    estimated_monthly_payment: int | None = Field(None, description="Total estimated monthly ownership cost")
+    mortgage_rate: float | None = Field(None, description="Interest rate used for the estimate (as Realtor.com reports it)")
+    loan_type: str | None = Field(None, description="e.g. 30-year fixed")
+    loan_term_years: int | None = None
+    loan_amount: int | None = None
+    down_payment: int | None = None
+    closing_cost: int | None = None
+    closing_cost_rate: str | None = Field(None, description="Closing cost rate as Realtor.com reports it")
+    due_at_close: int | None = Field(None, description="Total due at close (down payment + closing costs)")
+    total_payment: int | None = Field(None, description="Realtor.com's total_payment for the estimate")
+    average_rates: list[dict] | None = Field(None, description="Average rates by loan type: [{rate, loan_type, term, ...}]")
+    flood_insurance_requirement: str | None = None
+    flood_insurance_quotes: list[InsuranceQuote] | None = None
+    fire_insurance_quotes: list[InsuranceQuote] | None = None
+
+
+class HousingMarketStats(BaseModel):
+    median_rent_price: float | None = None
+    median_listing_price: float | None = None
+    median_sold_price: float | None = None
+    median_price_per_sqft: float | None = None
+    median_days_on_market: float | None = None
+
+
+class MarketStats(BaseModel):
+    estimated_rent: int | None = Field(None, description="Realtor.com rent estimate for this property")
+    estimated_rent_low: int | None = None
+    estimated_rent_high: int | None = None
+    neighborhood_name: str | None = None
+    neighborhood: HousingMarketStats | None = Field(None, description="Neighborhood medians (what the listing page shows)")
+    zip_code: HousingMarketStats | None = Field(None, description="ZIP code medians")

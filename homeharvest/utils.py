@@ -107,20 +107,60 @@ ordered_properties = [
     "next_open_house_end",
     "open_houses",
     "primary_photo",
-    "alt_photos"
+    "alt_photos",
+    "tags",  #: fork: listing tags (used by the feature matching and maps)
 ]
 
+#: Fork: columns added only when the matching option is used on scrape_property(). Data that
+#: upstream's extra_property_data already covers (history, original price, buyer's agent, median rent,
+#: insurance/tax rates, monthly_home_insurance) uses upstream's columns above instead.
+OPTIONAL_COLUMNS = {
+    "features": ["matched_features", "matched_keywords", "feature_evidence"],
+    "environmental_risk": [
+        "flood_factor_score", "flood_factor_severity", "flood_fema_zone", "flood_insurance_requirement",
+        "fire_factor_score", "fire_factor_severity", "heat_factor_score", "heat_factor_severity",
+        "wind_factor_score", "wind_factor_severity", "air_factor_score", "air_factor_severity",
+        "noise_score", "environmental_risk_url",
+    ],
+    "insurance": [
+        "estimated_monthly_payment", "principal_and_interest_monthly", "property_tax_monthly",
+        "hoa_monthly", "mortgage_insurance_monthly", "mortgage_rate", "loan_type", "loan_term_years",
+        "loan_amount", "down_payment", "closing_cost", "closing_cost_rate", "due_at_close",
+        "flood_insurance_requirement", "flood_insurance_quotes", "fire_insurance_quotes",
+    ],
+    "market_stats": [
+        "estimated_rent", "estimated_rent_low", "estimated_rent_high",
+        "neighborhood_median_listing_price", "neighborhood_median_sold_price",
+        "neighborhood_median_price_per_sqft", "neighborhood_median_days_on_market",
+        "zip_median_listing_price", "zip_median_sold_price",
+    ],
+}
 
-def process_result(result: Property) -> pd.DataFrame:
-    """One property as a one-row DataFrame with the ordered_properties columns."""
+
+def get_columns(extra_groups=None, extra_columns=None) -> list[str]:
+    """Upstream's columns plus the fork's optional column groups and extra columns (e.g. nearby)."""
+    columns = list(ordered_properties)
+    for column in [c for g in extra_groups or [] for c in OPTIONAL_COLUMNS.get(g, [])] + list(extra_columns or []):
+        if column not in columns:
+            columns.append(column)
+    return columns
+
+
+def process_result(result: Property, extra_groups=None, extra_columns=None) -> pd.DataFrame:
+    """One property as a one-row DataFrame with the ordered_properties columns (plus the fork's extras)."""
     pd = _pandas()
-    properties_df = pd.DataFrame([process_result_row(result)])
-    properties_df = properties_df.reindex(columns=ordered_properties)
+    columns = get_columns(extra_groups, list(extra_columns or []) + _nearby_columns([result]))
+    properties_df = pd.DataFrame([process_result_row(result, columns)])
+    return properties_df.reindex(columns=columns)[columns]
 
-    return properties_df[ordered_properties]
+
+def _nearby_columns(results) -> list[str]:
+    """<aspect>_ft / <aspect>_name for every aspect measured on any of the results (fork)."""
+    aspects = dict.fromkeys(a for r in results for a in (getattr(r, "nearby", None) or {}))
+    return [f"{a}_{suffix}" for a in aspects for suffix in ("ft", "name")]
 
 
-def properties_to_dataframe(results: list[Property]) -> pd.DataFrame:
+def properties_to_dataframe(results: list[Property], extra_groups=None, extra_columns=None) -> pd.DataFrame:
     """All properties as one DataFrame: the same values and dtypes as concatenating one
     process_result() frame per property (what HomeHarvest did up to 0.9.0), much faster.
 
@@ -132,11 +172,12 @@ def properties_to_dataframe(results: list[Property]) -> pd.DataFrame:
     if not results:
         return pd.DataFrame()
 
-    rows = [process_result_row(result) for result in results]
+    all_columns = get_columns(extra_groups, list(extra_columns or []) + _nearby_columns(results))
+    rows = [process_result_row(result, all_columns) for result in results]
     columns = {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=FutureWarning)
-        for column in ordered_properties:
+        for column in all_columns:
             groups: dict = {}
             for index, row in enumerate(rows):
                 value = row.get(column)
@@ -148,11 +189,14 @@ def properties_to_dataframe(results: list[Property]) -> pd.DataFrame:
             ]
             columns[column] = (pd.concat(parts) if len(parts) > 1 else parts[0]).sort_index()[column]
 
-    return pd.DataFrame(columns, columns=ordered_properties).reset_index(drop=True)
+    return pd.DataFrame(columns, columns=all_columns).reset_index(drop=True)
 
 
-def process_result_row(result: Property) -> dict:
-    """One property as a dict of output column -> value (before the DataFrame is built)."""
+def process_result_row(result: Property, columns=None) -> dict:
+    """One property as a dict of output column -> value (before the DataFrame is built).
+
+    ``columns`` defaults to ordered_properties; the fork's optional columns are filled when asked for.
+    """
     prop_data = {prop: None for prop in ordered_properties}
     prop_data.update(result.model_dump())
 
@@ -261,7 +305,67 @@ def process_result_row(result: Property) -> dict:
         prop_data["stories"] = description.stories
         prop_data["text"] = description.text
 
-    return {column: prop_data.get(column) for column in ordered_properties}
+    prop_data["tags"] = ", ".join(result.tags) if getattr(result, "tags", None) else None
+    _fork_columns(result, prop_data)
+    return {column: prop_data.get(column) for column in (columns or ordered_properties)}
+
+
+def _fork_columns(result: Property, prop_data: dict) -> None:
+    """Flatten the fork's nested opt-in data (matching, risk, payment card, market stats, nearby)."""
+    prop_data["matched_features"] = ", ".join(result.matched_features) if result.matched_features else None
+    prop_data["matched_keywords"] = ", ".join(result.matched_keywords) if result.matched_keywords else None
+    prop_data["feature_evidence"] = (
+        "; ".join(f"{k}: {v}" for k, v in result.feature_evidence.items()) if result.feature_evidence else None)
+
+    risk = result.environmental_risk
+    if risk:
+        for prefix, factor in (("flood", risk.flood), ("fire", risk.fire), ("heat", risk.heat),
+                               ("wind", risk.wind), ("air", risk.air)):
+            if factor is not None:
+                prop_data[f"{prefix}_factor_score"] = factor.score
+                prop_data[f"{prefix}_factor_severity"] = factor.severity
+        if risk.flood:
+            prop_data["flood_fema_zone"] = ", ".join(risk.flood.fema_zone) if risk.flood.fema_zone else None
+            prop_data["flood_insurance_requirement"] = risk.flood.insurance_requirement
+        prop_data["noise_score"] = risk.noise_score
+        prop_data["environmental_risk_url"] = next(
+            (f.report_url for f in (risk.flood, risk.fire, risk.heat, risk.wind, risk.air) if f and f.report_url), None)
+
+    insurance = result.insurance
+    if insurance:
+        for column in ("estimated_monthly_payment", "principal_and_interest_monthly", "property_tax_monthly",
+                       "hoa_monthly", "mortgage_insurance_monthly", "mortgage_rate", "loan_type", "loan_term_years",
+                       "loan_amount", "down_payment", "closing_cost", "closing_cost_rate", "due_at_close"):
+            prop_data[column] = getattr(insurance, column)
+        for column in ("flood_insurance_quotes", "fire_insurance_quotes"):
+            quotes = getattr(insurance, column)
+            prop_data[column] = [q.model_dump() for q in quotes] if quotes else None
+        if insurance.flood_insurance_requirement:
+            prop_data["flood_insurance_requirement"] = insurance.flood_insurance_requirement
+        #: upstream's own columns, when extra_property_data didn't fill them
+        for column, value in (("monthly_home_insurance", insurance.home_insurance_monthly),
+                              ("insurance_rate", insurance.insurance_rate),
+                              ("property_tax_rate", insurance.property_tax_rate)):
+            if prop_data.get(column) is None:
+                prop_data[column] = value
+
+    market = result.market_stats
+    if market:
+        prop_data["estimated_rent"] = market.estimated_rent
+        prop_data["estimated_rent_low"] = market.estimated_rent_low
+        prop_data["estimated_rent_high"] = market.estimated_rent_high
+        for prefix, stats, fields in (
+            ("neighborhood", market.neighborhood,
+             ("median_listing_price", "median_sold_price", "median_price_per_sqft", "median_days_on_market")),
+            ("zip", market.zip_code, ("median_listing_price", "median_sold_price")),
+        ):
+            if stats is not None:
+                for field in fields:
+                    prop_data[f"{prefix}_{field}"] = getattr(stats, field)
+
+    for aspect, feature in (result.nearby or {}).items():
+        prop_data[f"{aspect}_ft"] = feature.distance_ft
+        prop_data[f"{aspect}_name"] = feature.name
 
 
 def validate_input(listing_type: str | list[str] | None) -> None:
@@ -305,11 +409,10 @@ def validate_dates(date_from: str | None, date_to: str | None) -> None:
         )
 
 
-def validate_limit(limit: int) -> None:
-    #: 1 -> 10000 limit
-
-    if limit is not None and (limit < 1 or limit > 10000):
-        raise ValueError("Property limit must be between 1 and 10,000.")
+def validate_limit(limit: int | None) -> None:
+    #: fork: None = no limit; above 10,000 the search is split automatically (RealtorScraper._search_past_cap)
+    if limit is not None and limit < 1:
+        raise ValueError("Property limit must be at least 1 (or None for no limit).")
 
 
 def validate_offset(offset: int, limit: int = 10000) -> None:
@@ -325,12 +428,12 @@ def validate_offset(offset: int, limit: int = 10000) -> None:
     if offset is not None and offset < 0:
         raise ValueError("Offset must be non-negative (>= 0).")
 
-    # Check if offset + limit exceeds API's hard limit of 10,000
-    if offset is not None and limit is not None and (offset + limit) > 10000:
+    # offset pages within one search window of 10,000; past that the search is split automatically (fork)
+    if offset and (limit is None or offset + limit > 10000):
         raise ValueError(
-            f"offset ({offset}) + limit ({limit}) = {offset + limit} exceeds API maximum of 10,000. "
-            f"The API cannot return results beyond position 10,000. "
-            f"To fetch more results, narrow your search."
+            f"offset ({offset}) + limit ({limit}) goes past the API maximum of 10,000. "
+            "Use offset=0 with limit=None (or a limit above 10,000): larger searches are split "
+            "automatically by listing type, price and sold date."
         )
 
     # Warn if offset is not a multiple of 200 (API page size)

@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Union
+from typing import Any, Union
 
 import uuid
 from ...exceptions import AuthenticationError
@@ -46,7 +46,7 @@ class ScraperInput(BaseModel):
     foreclosure: bool | None = False
     extra_property_data: bool | None = True
     exclude_pending: bool | None = False
-    limit: int = 10000
+    limit: int | None = 10000  #: None = no limit (searches past 10,000 are split automatically)
     offset: int = 0
     return_type: ReturnType = ReturnType.pandas
 
@@ -82,6 +82,20 @@ class ScraperInput(BaseModel):
     open_house: bool | None = None
     open_house_from: str | None = None
     open_house_to: str | None = None
+
+    # --- fork additions ---
+    mls_status: list[str] | None = None
+    features: list[str] | None = None
+    nearby: list[str] | None = None
+    keywords: list[str] | None = None
+    match_mode: str = "any"
+    include_environmental_risk: bool = False
+    include_insurance: bool = False
+    include_market_stats: bool = False
+    requests_per_second: float | None = None
+    near: Any = None
+    far_from: Any = None
+    overpass_url: str | None = None
 
 
 class Scraper:
@@ -144,6 +158,20 @@ class Scraper:
         self.open_house = scraper_input.open_house
         self.open_house_from = scraper_input.open_house_from
         self.open_house_to = scraper_input.open_house_to
+
+        # --- fork additions ---
+        self.mls_status = scraper_input.mls_status
+        self.features = scraper_input.features
+        self.nearby = scraper_input.nearby
+        self.keywords = scraper_input.keywords
+        self.match_mode = scraper_input.match_mode
+        self.include_environmental_risk = scraper_input.include_environmental_risk
+        self.include_insurance = scraper_input.include_insurance
+        self.include_market_stats = scraper_input.include_market_stats
+        self.requests_per_second = scraper_input.requests_per_second
+        self.near = scraper_input.near
+        self.far_from = scraper_input.far_from
+        self.overpass_url = scraper_input.overpass_url
 
     def search(self) -> list[Union[Property | dict]]: ...
 

@@ -184,10 +184,11 @@ def _get(listing: Any, key: str):
         return listing.get(key)
     if isinstance(listing, pd.Series):
         return listing.get(key)
-    if key in ("property_tax_rate", "insurance_rate", "mortgage_rate", "property_tax_monthly",
-               "home_insurance_monthly") and getattr(listing, "insurance", None) is not None:
-        return getattr(listing.insurance, key, None)
-    return getattr(listing, key, None)
+    value = getattr(listing, key, None)
+    if value is None and getattr(listing, "insurance", None) is not None:
+        #: pydantic Property: the fork's payment card (home_insurance_monthly there = monthly_home_insurance)
+        value = getattr(listing.insurance, "home_insurance_monthly" if key == "monthly_home_insurance" else key, None)
+    return value
 
 
 def _missing(value) -> bool:
@@ -229,8 +230,8 @@ def estimate_from_listing(listing: Any, **overrides) -> PaymentEstimate:
     insurance = _as_pct(_get(listing, "insurance_rate"))
     if insurance is not None:
         params["home_insurance_pct"] = insurance
-    elif not _missing(_get(listing, "home_insurance_monthly")):
-        params["home_insurance_annual"] = float(_get(listing, "home_insurance_monthly")) * 12
+    elif not _missing(_get(listing, "monthly_home_insurance")):
+        params["home_insurance_annual"] = float(_get(listing, "monthly_home_insurance")) * 12
     hoa = _get(listing, "hoa_fee")
     if not _missing(hoa):
         params["hoa_monthly"] = float(hoa)

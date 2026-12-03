@@ -11,8 +11,10 @@ import copy
 import json
 import logging
 import random
+import re
 import threading
 import warnings
+from datetime import date, datetime, timedelta, timezone
 from concurrent.futures import Future, as_completed
 from json import JSONDecodeError
 from typing import Dict, Union
@@ -35,6 +37,15 @@ from ..models import (
     ReturnType
 )
 from .queries import GENERAL_RESULTS_QUERY, HOMES_DATA, SEARCH_SUGGESTIONS_QUERY, EXTRA_PROPERTY_FRAGMENT
+from .queries import (  #: fork additions
+    DETAIL_ENVIRONMENTAL_RISK_FIELDS,
+    DETAIL_INSURANCE_FIELDS,
+    DETAIL_MARKET_STATS_FIELDS,
+    build_location_aggregates_query,
+    build_property_details_query,
+)
+from .details import apply_details_to_property, apply_details_to_raw
+from ...client import limiter_for
 from .processors import (
     process_property,
     process_extra_property_details,
@@ -56,6 +67,17 @@ DATED_LISTING_TYPES = [
 ]
 
 
+#: Fork: GraphQL selections requested for each opt-in include_* flag (own batched requests)
+DETAIL_SELECTIONS = {
+    "environmental_risk": DETAIL_ENVIRONMENTAL_RISK_FIELDS,
+    "insurance": DETAIL_INSURANCE_FIELDS,
+    "market_stats": DETAIL_MARKET_STATS_FIELDS,
+}
+_SAFE_PROPERTY_ID = re.compile(r"^[A-Za-z0-9_]+$")
+#: limit=None: collect everything (searches past API_RESULT_CAP are split)
+UNLIMITED = 10 ** 12
+
+
 class RealtorScraper(Scraper):
     SEARCH_GQL_URL = "https://www.realtor.com/frontdoor/graphql"
     NUM_PROPERTY_WORKERS = 20  #: CPU-only parsing threads (no network)
@@ -74,8 +96,25 @@ class RealtorScraper(Scraper):
     #: sort fields the search API accepts (pending_date is sorted client-side only)
     SERVER_SORT_FIELDS = {"list_date", "sold_date", "list_price", "sqft", "beds", "baths", "last_update_date"}
 
+    #: Fork: splitting searches past the API's result cap
+    API_RESULT_CAP = 10000  #: the API pages through at most this many results per search
+    PRICE_BAND_EDGES = (0, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000)
+    SOLD_DATE_FLOOR = date(1990, 1, 1)
+    PRICE_SPLITTABLE = ("FOR_SALE", "FOR_RENT", "PENDING", "NEW_COMMUNITY", "READY_TO_BUILD", "OTHER")
+    OPT_IN_BATCH_SIZE = 20  #: homes per opt-in detail request (the API rejects large queries)
+
     def __init__(self, scraper_input):
         super().__init__(scraper_input)
+        if self.limit is None:
+            self.limit = UNLIMITED
+        self._location_info = None
+        self._band = None          #: (low, high) price or sold-date band of a split sub-search
+        self._no_split = False     #: set when a piece can't be split any further
+        #: how complete the search was (used by tracking); one dict shared with sub-search copies
+        self.stats = {"location_found": True, "reported_total": None, "capped": False,
+                      "truncated_by_limit": False, "incomplete": False}
+        #: optional steady rate limit (requests_per_second), shared by every scraper in the process
+        self.rate_limiter = limiter_for(self.SEARCH_GQL_URL)
 
     @staticmethod
     def _minify_query(query: str) -> str:
@@ -135,6 +174,7 @@ class RealtorScraper(Scraper):
             self._sleep(wait)
 
         while True:
+            self.rate_limiter.wait(self.requests_per_second)  #: fork: optional steady rate limit
             try:
                 response = self.http.post(
                     self.SEARCH_GQL_URL, headers=DEFAULT_HEADERS, data=body, fresh_connection=forbidden_retries > 0
@@ -708,14 +748,18 @@ class RealtorScraper(Scraper):
 
     def search(self):
         try:
-            return self._search()
+            homes = self._search()
+            homes = self._apply_post_filters(homes)    #: fork: mls_status, features / keywords, near / far_from
+            return self._enrich_with_details(homes)    #: fork: include_* opt-in details
         finally:
             self.http.close()  #: drop the pooled connection (it reopens if this scraper is reused)
 
     def _search(self):
         location_info = self.handle_location()
         if not location_info:
+            self.stats["location_found"] = False
             return []
+        self._location_info = location_info
 
         if location_info["area_type"] == "address" and not self.radius:  #: single address search, non comps
             return self.handle_home(location_info["mpr_id"])
@@ -764,6 +808,7 @@ class RealtorScraper(Scraper):
                     HomeHarvestWarning,
                     stacklevel=3,
                 )
+                self.stats["incomplete"] = True
                 break
 
             for home in child_homes:
@@ -788,7 +833,7 @@ class RealtorScraper(Scraper):
         being fetched (so they overlap with the later pages)."""
         offsets = list(range(
             self.offset + self.DEFAULT_PAGE_SIZE,
-            min(total, self.offset + self.limit),
+            min(total, self.offset + self.limit, self.API_RESULT_CAP),
             self.DEFAULT_PAGE_SIZE,
         ))
         if not offsets:
@@ -837,6 +882,7 @@ class RealtorScraper(Scraper):
                     break
 
         if failures:
+            self.stats["incomplete"] = True
             first_error = failures[0][1]
             missing_pages = len(failures) + skipped
             warnings.warn(
@@ -889,7 +935,19 @@ class RealtorScraper(Scraper):
         result = self.general_search(search_variables, search_type=search_type, finish=not overlap)
         total = result["total"]
         homes = result["properties"]
-        more_pages = self.offset + self.DEFAULT_PAGE_SIZE < min(total, self.offset + self.limit)
+
+        #: fork: report completeness, and split searches with more matches than the API pages through
+        if self.stats["reported_total"] is None:
+            self.stats["reported_total"] = total
+        if self._needs_cap_split(total, search_type):
+            return self._search_past_cap(total)
+        if total > self._window_end() - self.offset:
+            if self.offset + self.limit <= self.API_RESULT_CAP:
+                self.stats["truncated_by_limit"] = True
+            else:
+                self.stats["capped"] = True
+
+        more_pages = self.offset + self.DEFAULT_PAGE_SIZE < min(total, self._window_end())
 
         # Fetch remaining pages (parallel or sequential), keeping partial results on errors
         if overlap and more_pages:
@@ -926,6 +984,241 @@ class RealtorScraper(Scraper):
             homes = self._apply_raw_data_filters(homes)
 
         return homes
+
+
+    # ======================================================================
+    # Fork additions
+    # ======================================================================
+
+    # -- client-side post filters ---------------------------------------------------
+    def _apply_post_filters(self, homes):
+        if self.mls_status:
+            homes = self._apply_mls_status_filter(homes)
+        if self.features or self.nearby or self.keywords:
+            from ....features import filter_properties
+            homes = filter_properties(homes, features=self.features, nearby=self.nearby,
+                                      keywords=self.keywords, match_mode=self.match_mode)
+        if self.near or self.far_from:
+            from .... import nearby as nearby_module
+            homes = nearby_module.apply_proximity(
+                homes, near=self.near, far_from=self.far_from, overpass_url=self.overpass_url,
+                client=nearby_module.get_overpass_client(self.overpass_url))
+        return homes
+
+    def _apply_mls_status_filter(self, homes):
+        """Keep homes whose mls_status contains any requested value (case-insensitive substring)."""
+        wanted = [str(v).strip().lower() for v in self.mls_status if str(v).strip()]
+        if not wanted:
+            return homes
+        kept = []
+        for home in homes:
+            value = home.get("mls_status") if isinstance(home, dict) else getattr(home, "mls_status", None)
+            if value and any(w in str(value).lower() for w in wanted):
+                kept.append(home)
+        return kept
+
+    # -- opt-in details (include_environmental_risk / include_insurance / include_market_stats) --
+    def _detail_includes(self) -> set[str]:
+        return {name for name, on in (("environmental_risk", self.include_environmental_risk),
+                                      ("insurance", self.include_insurance),
+                                      ("market_stats", self.include_market_stats)) if on}
+
+    def _enrich_with_details(self, homes):
+        include = self._detail_includes()
+        if not include or not homes:
+            return homes
+        selections = [DETAIL_SELECTIONS[name] for name in sorted(include)]
+        ids = list(dict.fromkeys(
+            str(h.get("property_id") if isinstance(h, dict) else h.property_id) for h in homes))
+        details = self.get_property_details(ids, selections)
+        for home in homes:
+            if isinstance(home, dict):
+                apply_details_to_raw(home, details.get(str(home.get("property_id"))))
+            else:
+                apply_details_to_property(home, details.get(str(home.property_id)), include)
+        return homes
+
+    def get_property_details(self, property_ids: list[str], selections: list[str]) -> dict:
+        """Fetch opt-in selections in batches of OPT_IN_BATCH_SIZE (a few at a time with parallel=True).
+
+        Problems are reported with a HomeHarvestWarning; the search results are always returned.
+        """
+        property_ids = [pid for pid in property_ids if pid and _SAFE_PROPERTY_ID.match(str(pid))]
+        if not property_ids or not selections:
+            return {}
+        batches = [property_ids[i:i + self.OPT_IN_BATCH_SIZE]
+                   for i in range(0, len(property_ids), self.OPT_IN_BATCH_SIZE)]
+        blocked = threading.Event()
+        details: dict = {}
+        errors: list[str] = []
+
+        def fetch(batch):
+            if blocked.is_set():
+                return None
+            try:
+                return self._fetch_opt_in_batch(batch, selections)
+            except (AuthenticationError, RateLimitError) as exc:
+                blocked.set()  #: blocked: stop asking, keep the search results
+                errors.append(f"{type(exc).__name__}: {exc}")
+            except RECOVERABLE_ERRORS + (ValueError,) as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+            return None
+
+        first = fetch(batches[0])  #: the first batch goes alone, so a 403 / 429 costs one request
+        outcomes = [first]
+        if batches[1:] and not blocked.is_set():
+            if self.parallel:
+                with runtime.new_executor(self.DETAIL_WORKERS) as executor:
+                    outcomes += list(executor.map(fetch, batches[1:]))
+            else:
+                outcomes += [fetch(batch) for batch in batches[1:]]
+        for found in outcomes:
+            details.update(found or {})
+
+        missing = len(property_ids) - len(details)
+        if errors or missing:
+            warnings.warn(
+                f"Could not fetch the include_* details for {missing} of {len(property_ids)} properties"
+                + (f" ({errors[0]})" if errors else "") + "; they are returned without them.",
+                HomeHarvestWarning, stacklevel=3)
+        return details
+
+    def _fetch_opt_in_batch(self, property_ids: list[str], selections: list[str]) -> dict:
+        data = self._graphql_post(build_property_details_query(property_ids, selections), {}, "GetPropertyDetails")
+        if not data or data.get("data") is None:
+            messages = [e.get("message", "") for e in (data or {}).get("errors", []) if isinstance(e, dict)]
+            raise ValueError("; ".join(messages)[:300] or "no data")
+        return {key[len("home_"):]: value for key, value in data["data"].items() if key.startswith("home_") and value}
+
+    # -- location aggregates (homeharvest.locations) ---------------------------------
+    def get_location_aggregates(self, fields: list[str], size: int = 2000) -> dict | None:
+        """Realtor.com's raw ``aggregation`` JSON (counties / cities / postal codes) for the location."""
+        location_info = self.handle_location()
+        if not location_info or not location_info.get("text"):
+            return None
+        if self.listing_type is None:
+            statuses = ["for_sale", "for_rent", "sold", "off_market"]
+        else:
+            types = self.listing_type if isinstance(self.listing_type, list) else [self.listing_type]
+            statuses = list(dict.fromkeys(
+                "for_sale" if lt == ListingType.PENDING else lt.value.lower() for lt in types))
+        try:
+            data = self._graphql_post(build_location_aggregates_query(fields, statuses, size),
+                                      {"search_location": {"location": location_info["text"]}},
+                                      "GetLocationAggregates")
+        finally:
+            self.http.close()
+        return (((data or {}).get("data") or {}).get("home_search") or {}).get("aggregation")
+
+    # -- splitting searches past API_RESULT_CAP (limit=None or > 10,000) ---------------
+    def _window_end(self) -> int:
+        """Last result position one search may page to: offset + limit, at most the API cap."""
+        return min(self.API_RESULT_CAP, self.offset + self.limit)
+
+    def _needs_cap_split(self, total: int, search_type: str) -> bool:
+        wants_more = self.offset + self.limit > self.API_RESULT_CAP
+        return (search_type in ("area", "comps") and total > self.API_RESULT_CAP and wants_more
+                and not self._no_split and self._location_info is not None)
+
+    def _split_dimension(self) -> str | None:
+        if self.listing_type == ListingType.SOLD:
+            return "sold_date"
+        if isinstance(self.listing_type, ListingType) and self.listing_type.name in self.PRICE_SPLITTABLE:
+            return "price"
+        return None
+
+    def _child_bands(self, dimension: str) -> list[tuple] | None:
+        if dimension == "price":
+            if self._band is None:
+                low = float(self.price_min or 0)
+                high = float(self.price_max) if self.price_max is not None else None
+                edges = sorted({low} | {float(e) for e in self.PRICE_BAND_EDGES
+                                        if e > low and (high is None or e <= high)})
+                bands = [(a, round(b - 0.01, 2)) for a, b in zip(edges, edges[1:])] + [(edges[-1], high)]
+                return bands if len(bands) > 1 else self._halve_price(low, high)
+            return self._halve_price(*self._band)
+        start, end = self._band or self._sold_date_range()
+        if (end - start).days < 1:
+            return None
+        middle = start + (end - start) // 2
+        return [(middle + timedelta(days=1), end), (start, middle)]  #: newest first
+
+    @staticmethod
+    def _halve_price(low: float, high: float | None) -> list[tuple] | None:
+        if high is None:
+            split = max(low * 2, 100_000.0)
+            return [(low, round(split - 0.01, 2)), (split, None)]
+        if high - low < 1:
+            return None
+        middle = round((low + high) / 2, 2)
+        return [(low, middle), (round(middle + 0.01, 2), high)]
+
+    def _sold_date_range(self) -> tuple[date, date]:
+        today = datetime.now(timezone.utc).date()
+        if self.date_from or self.date_to:
+            start = (datetime.fromisoformat(self.date_from.replace("Z", "+00:00")).date()
+                     if self.date_from else self.SOLD_DATE_FLOOR)
+            end = datetime.fromisoformat(self.date_to.replace("Z", "+00:00")).date() if self.date_to else today
+            return start, end
+        if self.last_x_days:
+            return today - timedelta(days=self.last_x_days), today
+        if self.past_hours:
+            return today - timedelta(days=int(self.past_hours / 24) + 1), today
+        return self.SOLD_DATE_FLOOR, today
+
+    def _band_scraper(self, dimension: str, band: tuple, remaining: int):
+        sub = copy.copy(self)
+        sub._band = band
+        sub.offset = 0
+        sub.limit = remaining
+        if dimension == "price":
+            sub.price_min, sub.price_max = band
+        else:
+            sub.date_from, sub.date_to = band[0].isoformat(), band[1].isoformat()
+            sub.date_from_precision = sub.date_to_precision = "day"
+            sub.last_x_days = None
+            sub.past_hours = None  #: the parent re-applies an hour-precision filter after merging
+        return sub
+
+    def _search_past_cap(self, total: int):
+        """Collect more than API_RESULT_CAP results by splitting into smaller searches."""
+        if self.listing_type is None or isinstance(self.listing_type, list):
+            types = (list(dict.fromkeys(self.listing_type)) if isinstance(self.listing_type, list)
+                     else [ListingType.FOR_SALE, ListingType.FOR_RENT, ListingType.SOLD, ListingType.OFF_MARKET])
+            return self._search_each_listing_type(self._location_info, types)
+
+        dimension = self._split_dimension()
+        bands = self._child_bands(dimension) if dimension else None
+        if not bands:
+            what = (f"{self.listing_type.value.lower()} listings can't be split further" if dimension is None
+                    else f"a {dimension.replace('_', ' ')} band of {self._band} can't be split")
+            warnings.warn(
+                f"{total:,} matching listings but the API returns at most {self.API_RESULT_CAP:,} per search and "
+                f"{what}; only the first {self.API_RESULT_CAP:,} are returned. Narrow the search to get the rest.",
+                HomeHarvestWarning, stacklevel=3)
+            capped = copy.copy(self)
+            capped._no_split = True
+            return capped._search_location(self._location_info)
+
+        merged, seen = [], set()
+        limit = self.offset + self.limit
+        for band in bands:
+            remaining = limit - len(merged)
+            if remaining <= 0:
+                self.stats["truncated_by_limit"] = True  #: bands left unsearched
+                break
+            for home in self._band_scraper(dimension, band, remaining)._search_location(self._location_info):
+                property_id = home.get("property_id") if isinstance(home, dict) else home.property_id
+                if property_id not in seen:
+                    seen.add(property_id)
+                    merged.append(home)
+        if self.past_hours or "hour" in (self.date_from_precision, self.date_to_precision):
+            merged = self._apply_hour_based_date_filter(merged)
+        if self.sort_by:
+            merged = self._apply_sort(merged)
+        if len(merged) > limit:
+            self.stats["truncated_by_limit"] = True
+        return merged[:limit]
 
     def _apply_hour_based_date_filter(self, homes):
         """Apply client-side hour-based date filtering for all listing types.
