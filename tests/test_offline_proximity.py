@@ -216,7 +216,7 @@ class Session:
     def __init__(self, script):
         self.script, self.calls = script, []
 
-    def post(self, url, data, headers, timeout):
+    def post(self, url, data, headers, **kwargs):
         self.calls.append((url, data, headers))
         return self.script.pop(0)
 

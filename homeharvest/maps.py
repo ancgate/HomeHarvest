@@ -307,8 +307,8 @@ def property_points(properties: Any, *, features=None, nearby=None, keywords=Non
             ("Wind risk", _risk_label(row, "wind")),
             ("Air quality", _risk_label(row, "air")),
             ("FEMA zone", row.get("flood_fema_zone")),
-            ("Home insurance", f"{_money(row.get('home_insurance_monthly'))}/mo"
-             if row.get("home_insurance_monthly") else None),
+            ("Home insurance", f"{_money(row.get('monthly_home_insurance'))}/mo"
+             if row.get("monthly_home_insurance") else None),
             ("Rent estimate", f"{_money(row.get('estimated_rent'))}/mo" if row.get("estimated_rent") else None),
             ("County", row.get("county")),
             ("MLS #", row.get("mls_id")),

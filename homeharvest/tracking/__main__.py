@@ -34,7 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--keywords", nargs="+", help="Free-text keywords")
     p.add_argument("--near", nargs="+", metavar="ASPECT[:DIST]", help="Real distance, e.g. cul_de_sac:300ft")
     p.add_argument("--far-from", nargs="+", metavar="ASPECT[:DIST]", help="e.g. power_line:500ft")
-    p.add_argument("--history", action="store_true", help="include_property_history for new/changed listings")
+    p.add_argument("--history", action="store_true", help="include_property_history (history, original price, buyer agent) for every listing")
     p.add_argument("--risk", action="store_true", help="include_environmental_risk for new/changed listings")
     p.add_argument("--insurance", action="store_true", help="include_insurance for new/changed listings")
     p.add_argument("--market", action="store_true", help="include_market_stats for new/changed listings")

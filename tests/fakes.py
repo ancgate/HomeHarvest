@@ -214,6 +214,10 @@ class FakeRealtorAPI:
             return {"data": {"homeSearch": {"__typename": "SearchHomeResult", "count": len(page),
                                             "total": len(results), "results": page}}}
 
+        if operation_name == "GetHomeDetails" and "home_" in query:  #: upstream's batched extra details
+            ids = re.findall(r'home_([A-Za-z0-9_]+): home\(', query)
+            return {"data": {f"home_{pid}": deepcopy(self.details.get(pid)) for pid in ids}}
+
         if operation_name == "GetHomeDetails":
             pid = variables.get("property_id")
             home = next((h for h in self.homes if h["property_id"] == pid), None)

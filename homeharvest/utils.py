@@ -1,9 +1,23 @@
 from __future__ import annotations
-import pandas as pd
 import warnings
+from typing import TYPE_CHECKING
 from datetime import datetime
 from .core.scrapers.models import Property, ListingType, Advertisers
 from .exceptions import InvalidListingType, InvalidDate
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def _pandas():
+    """pandas, imported on first use: only return_type="pandas" needs it (it's optional under Pyodide)."""
+    try:
+        import pandas
+    except ImportError as exc:  # pragma: no cover - pandas is a dependency on CPython
+        raise ImportError(
+            'return_type="pandas" needs pandas: pip install pandas, or use return_type="pydantic" or "raw".'
+        ) from exc
+    return pandas
 
 ordered_properties = [
     "property_url",
@@ -32,6 +46,11 @@ ordered_properties = [
     "list_price",
     "list_price_min",
     "list_price_max",
+    "previous_list_price",
+    "original_list_price",
+    "last_price_change_amount",
+    "last_price_change_date",
+    "price_reduced_amount",
     "list_date",
     "pending_date",
     "sold_price",
@@ -43,6 +62,7 @@ ordered_properties = [
     "estimated_value",
     "tax",
     "tax_history",
+    "property_history",
     "new_construction",
     "lot_sqft",
     "price_per_sqft",
@@ -51,8 +71,13 @@ ordered_properties = [
     "neighborhoods",
     "county",
     "fips_code",
+    "neighborhood_median_rent",
+    "zip_median_rent",
     "stories",
     "hoa_fee",
+    "insurance_rate",
+    "property_tax_rate",
+    "monthly_home_insurance",
     "parking_garage",
     "agent_id",
     "agent_name",
@@ -73,102 +98,107 @@ ordered_properties = [
     "buyer_agent_name",
     "buyer_agent_email",
     "buyer_agent_phones",
+    "buyer_agent_mls_set",
+    "buyer_agent_nrds_id",
     "buyer_broker_name",
     "buyer_office_name",
-    "buyer_office_phones",
     "nearby_schools",
+    "next_open_house_start",
+    "next_open_house_end",
+    "open_houses",
     "primary_photo",
     "alt_photos",
-    "tags",
+    "tags",  #: fork: listing tags (used by the feature matching and maps)
 ]
 
-#: Columns only added to the DataFrame when the matching option is used on scrape_property()
+#: Fork: columns added only when the matching option is used on scrape_property(). Data that
+#: upstream's extra_property_data already covers (history, original price, buyer's agent, median rent,
+#: insurance/tax rates, monthly_home_insurance) uses upstream's columns above instead.
 OPTIONAL_COLUMNS = {
-    "features": [
-        "matched_features",
-        "matched_keywords",
-        "feature_evidence",
-    ],
-    "property_history": [
-        "original_list_price",
-        "last_price_change_amount",
-        "last_price_change_date",
-        "property_history",
-    ],
+    "features": ["matched_features", "matched_keywords", "feature_evidence"],
     "environmental_risk": [
-        "flood_factor_score",
-        "flood_factor_severity",
-        "flood_fema_zone",
-        "flood_insurance_requirement",
-        "fire_factor_score",
-        "fire_factor_severity",
-        "heat_factor_score",
-        "heat_factor_severity",
-        "wind_factor_score",
-        "wind_factor_severity",
-        "air_factor_score",
-        "air_factor_severity",
-        "noise_score",
-        "environmental_risk_url",
+        "flood_factor_score", "flood_factor_severity", "flood_fema_zone", "flood_insurance_requirement",
+        "fire_factor_score", "fire_factor_severity", "heat_factor_score", "heat_factor_severity",
+        "wind_factor_score", "wind_factor_severity", "air_factor_score", "air_factor_severity",
+        "noise_score", "environmental_risk_url",
     ],
     "insurance": [
-        "home_insurance_monthly",
-        "insurance_rate",
-        "property_tax_rate",
-        "property_tax_monthly",
-        "estimated_monthly_payment",
-        "principal_and_interest_monthly",
-        "hoa_monthly",
-        "mortgage_insurance_monthly",
-        "mortgage_rate",
-        "loan_type",
-        "loan_term_years",
-        "loan_amount",
-        "down_payment",
-        "closing_cost",
-        "closing_cost_rate",
-        "due_at_close",
-        "flood_insurance_requirement",
-        "flood_insurance_quotes",
-        "fire_insurance_quotes",
+        "estimated_monthly_payment", "principal_and_interest_monthly", "property_tax_monthly",
+        "hoa_monthly", "mortgage_insurance_monthly", "mortgage_rate", "loan_type", "loan_term_years",
+        "loan_amount", "down_payment", "closing_cost", "closing_cost_rate", "due_at_close",
+        "flood_insurance_requirement", "flood_insurance_quotes", "fire_insurance_quotes",
     ],
     "market_stats": [
-        "estimated_rent",
-        "estimated_rent_low",
-        "estimated_rent_high",
-        "neighborhood_median_rent_price",
-        "neighborhood_median_listing_price",
-        "neighborhood_median_sold_price",
-        "neighborhood_median_price_per_sqft",
-        "neighborhood_median_days_on_market",
-        "zip_median_rent_price",
-        "zip_median_listing_price",
-        "zip_median_sold_price",
+        "estimated_rent", "estimated_rent_low", "estimated_rent_high",
+        "neighborhood_median_listing_price", "neighborhood_median_sold_price",
+        "neighborhood_median_price_per_sqft", "neighborhood_median_days_on_market",
+        "zip_median_listing_price", "zip_median_sold_price",
     ],
 }
 
 
 def get_columns(extra_groups=None, extra_columns=None) -> list[str]:
-    """Base DataFrame columns plus optional column groups (see OPTIONAL_COLUMNS) and extra columns."""
+    """Upstream's columns plus the fork's optional column groups and extra columns (e.g. nearby)."""
     columns = list(ordered_properties)
-    for group in extra_groups or []:
-        for column in OPTIONAL_COLUMNS.get(group, []):
-            if column not in columns:
-                columns.append(column)
-    for column in extra_columns or []:
+    for column in [c for g in extra_groups or [] for c in OPTIONAL_COLUMNS.get(g, [])] + list(extra_columns or []):
         if column not in columns:
             columns.append(column)
     return columns
 
 
 def process_result(result: Property, extra_groups=None, extra_columns=None) -> pd.DataFrame:
-    nearby_columns = [f"{aspect}_{suffix}" for aspect in (result.nearby or {}) for suffix in ("ft", "name")]
-    columns = get_columns(extra_groups, list(extra_columns or []) + nearby_columns)
-    prop_data = {prop: None for prop in columns}
+    """One property as a one-row DataFrame with the ordered_properties columns (plus the fork's extras)."""
+    pd = _pandas()
+    columns = get_columns(extra_groups, list(extra_columns or []) + _nearby_columns([result]))
+    properties_df = pd.DataFrame([process_result_row(result, columns)])
+    return properties_df.reindex(columns=columns)[columns]
+
+
+def _nearby_columns(results) -> list[str]:
+    """<aspect>_ft / <aspect>_name for every aspect measured on any of the results (fork)."""
+    aspects = dict.fromkeys(a for r in results for a in (getattr(r, "nearby", None) or {}))
+    return [f"{a}_{suffix}" for a in aspects for suffix in ("ft", "name")]
+
+
+def properties_to_dataframe(results: list[Property], extra_groups=None, extra_columns=None) -> pd.DataFrame:
+    """All properties as one DataFrame: the same values and dtypes as concatenating one
+    process_result() frame per property (what HomeHarvest did up to 0.9.0), much faster.
+
+    pandas picks a concatenated column's dtype from the dtype each one-row frame inferred
+    (e.g. ints with a None become object, floats with a None stay float64). That depends
+    only on the kinds of values, so each column is built from one small frame per value kind.
+    """
+    pd = _pandas()
+    if not results:
+        return pd.DataFrame()
+
+    all_columns = get_columns(extra_groups, list(extra_columns or []) + _nearby_columns(results))
+    rows = [process_result_row(result, all_columns) for result in results]
+    columns = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        for column in all_columns:
+            groups: dict = {}
+            for index, row in enumerate(rows):
+                value = row.get(column)
+                kind = "nan" if isinstance(value, float) and value != value else type(value)
+                groups.setdefault(kind, []).append(index)
+            parts = [
+                pd.DataFrame({column: [rows[i].get(column) for i in indexes]}, index=indexes)
+                for indexes in groups.values()
+            ]
+            columns[column] = (pd.concat(parts) if len(parts) > 1 else parts[0]).sort_index()[column]
+
+    return pd.DataFrame(columns, columns=all_columns).reset_index(drop=True)
+
+
+def process_result_row(result: Property, columns=None) -> dict:
+    """One property as a dict of output column -> value (before the DataFrame is built).
+
+    ``columns`` defaults to ordered_properties; the fork's optional columns are filled when asked for.
+    """
+    prop_data = {prop: None for prop in ordered_properties}
     prop_data.update(result.model_dump())
-    for aspect, feature in (result.nearby or {}).items():
-        prop_data[f"{aspect}_ft"] = feature.distance_ft
-        prop_data[f"{aspect}_name"] = feature.name
 
     if "address" in prop_data and prop_data["address"]:
         address_data = prop_data["address"]
@@ -210,31 +240,47 @@ def process_result(result: Property, extra_groups=None, extra_columns=None) -> p
             prop_data["office_mls_set"] = office_data.get("mls_set")
 
         if advertiser_data.get("buyer_agent"):
-            buyer_agent = advertiser_data["buyer_agent"]
-            prop_data["buyer_agent_id"] = buyer_agent.get("uuid")
-            prop_data["buyer_agent_name"] = buyer_agent.get("name")
-            prop_data["buyer_agent_email"] = buyer_agent.get("email")
-            prop_data["buyer_agent_phones"] = buyer_agent.get("phones")
+            buyer_data = advertiser_data["buyer_agent"]
+            prop_data["buyer_agent_id"] = buyer_data.get("uuid")
+            prop_data["buyer_agent_name"] = buyer_data.get("name")
+            prop_data["buyer_agent_email"] = buyer_data.get("email")
+            prop_data["buyer_agent_phones"] = buyer_data.get("phones")
+            prop_data["buyer_agent_mls_set"] = buyer_data.get("mls_set")
+            prop_data["buyer_agent_nrds_id"] = buyer_data.get("nrds_id")
 
         if advertiser_data.get("buyer_broker"):
             prop_data["buyer_broker_name"] = advertiser_data["buyer_broker"].get("name")
 
         if advertiser_data.get("buyer_office"):
             prop_data["buyer_office_name"] = advertiser_data["buyer_office"].get("name")
-            prop_data["buyer_office_phones"] = advertiser_data["buyer_office"].get("phones")
-
-    prop_data["tags"] = ", ".join(result.tags) if result.tags else None
-    _flatten_optional_groups(result, prop_data, extra_groups or [])
 
     prop_data["price_per_sqft"] = prop_data["prc_sqft"]
     prop_data["nearby_schools"] = filter(None, prop_data["nearby_schools"]) if prop_data["nearby_schools"] else None
     prop_data["nearby_schools"] = ", ".join(set(prop_data["nearby_schools"])) if prop_data["nearby_schools"] else None
     
     # Convert datetime objects to strings for CSV (preserve full datetime including time)
-    for date_field in ["list_date", "pending_date", "last_sold_date", "last_status_change_date"]:
+    for date_field in ["list_date", "pending_date", "last_sold_date", "last_status_change_date", "last_price_change_date"]:
         if prop_data.get(date_field):
             prop_data[date_field] = prop_data[date_field].strftime("%Y-%m-%d %H:%M:%S") if hasattr(prop_data[date_field], 'strftime') else prop_data[date_field]
     
+    # Open houses: the next one as two columns, and all of them as one readable string
+    open_houses = sorted(
+        (o for o in (getattr(result, "open_houses", None) or []) if getattr(o, "start_date", None)),
+        key=lambda o: o.start_date,
+    )
+    if open_houses:
+        first = open_houses[0]
+        prop_data["next_open_house_start"] = first.start_date.strftime("%Y-%m-%d %H:%M:%S")
+        prop_data["next_open_house_end"] = first.end_date.strftime("%Y-%m-%d %H:%M:%S") if first.end_date else None
+        prop_data["open_houses"] = "; ".join(
+            f"{o.start_date:%Y-%m-%d %H:%M}"
+            + (f"-{o.end_date:%H:%M}" if o.end_date else "")
+            + (f" {o.time_zone}" if o.time_zone else "")
+            for o in open_houses
+        )
+    else:
+        prop_data["next_open_house_start"] = prop_data["next_open_house_end"] = prop_data["open_houses"] = None
+
     # Convert HttpUrl objects to strings for CSV
     if prop_data.get("property_url"):
         prop_data["property_url"] = str(prop_data["property_url"])
@@ -259,88 +305,67 @@ def process_result(result: Property, extra_groups=None, extra_columns=None) -> p
         prop_data["stories"] = description.stories
         prop_data["text"] = description.text
 
-    properties_df = pd.DataFrame([prop_data])
-    properties_df = properties_df.reindex(columns=columns)
-
-    return properties_df[columns]
-
-
-def _risk_columns(prop_data: dict, prefix: str, risk) -> None:
-    if risk is not None:
-        prop_data[f"{prefix}_factor_score"] = risk.score
-        prop_data[f"{prefix}_factor_severity"] = risk.severity
+    prop_data["tags"] = ", ".join(result.tags) if getattr(result, "tags", None) else None
+    _fork_columns(result, prop_data)
+    return {column: prop_data.get(column) for column in (columns or ordered_properties)}
 
 
-def _market_columns(prop_data: dict, prefix: str, stats, fields) -> None:
-    if stats is not None:
-        for field in fields:
-            prop_data[f"{prefix}_{field}"] = getattr(stats, field)
+def _fork_columns(result: Property, prop_data: dict) -> None:
+    """Flatten the fork's nested opt-in data (matching, risk, payment card, market stats, nearby)."""
+    prop_data["matched_features"] = ", ".join(result.matched_features) if result.matched_features else None
+    prop_data["matched_keywords"] = ", ".join(result.matched_keywords) if result.matched_keywords else None
+    prop_data["feature_evidence"] = (
+        "; ".join(f"{k}: {v}" for k, v in result.feature_evidence.items()) if result.feature_evidence else None)
 
-
-def _flatten_optional_groups(result: Property, prop_data: dict, extra_groups) -> None:
-    """Flatten nested opt-in data (features, history, risk, insurance, market stats) into columns."""
-    if "features" in extra_groups:
-        prop_data["matched_features"] = ", ".join(result.matched_features) if result.matched_features else None
-        prop_data["matched_keywords"] = ", ".join(result.matched_keywords) if result.matched_keywords else None
-        prop_data["feature_evidence"] = (
-            "; ".join(f"{k}: {v}" for k, v in result.feature_evidence.items()) if result.feature_evidence else None
-        )
-
-    if "property_history" in extra_groups:
-        prop_data["property_history"] = (
-            [event.model_dump() for event in result.property_history] if result.property_history else None
-        )
-        if result.last_price_change_date:
-            prop_data["last_price_change_date"] = result.last_price_change_date.strftime("%Y-%m-%d %H:%M:%S")
-
-    if "environmental_risk" in extra_groups and result.environmental_risk:
-        risk = result.environmental_risk
-        _risk_columns(prop_data, "flood", risk.flood)
-        _risk_columns(prop_data, "fire", risk.fire)
-        _risk_columns(prop_data, "heat", risk.heat)
-        _risk_columns(prop_data, "wind", risk.wind)
-        _risk_columns(prop_data, "air", risk.air)
+    risk = result.environmental_risk
+    if risk:
+        for prefix, factor in (("flood", risk.flood), ("fire", risk.fire), ("heat", risk.heat),
+                               ("wind", risk.wind), ("air", risk.air)):
+            if factor is not None:
+                prop_data[f"{prefix}_factor_score"] = factor.score
+                prop_data[f"{prefix}_factor_severity"] = factor.severity
         if risk.flood:
             prop_data["flood_fema_zone"] = ", ".join(risk.flood.fema_zone) if risk.flood.fema_zone else None
             prop_data["flood_insurance_requirement"] = risk.flood.insurance_requirement
         prop_data["noise_score"] = risk.noise_score
         prop_data["environmental_risk_url"] = next(
-            (r.report_url for r in (risk.flood, risk.fire, risk.heat, risk.wind, risk.air) if r and r.report_url),
-            None,
-        )
+            (f.report_url for f in (risk.flood, risk.fire, risk.heat, risk.wind, risk.air) if f and f.report_url), None)
 
-    if "insurance" in extra_groups and result.insurance:
-        insurance = result.insurance
-        prop_data["home_insurance_monthly"] = insurance.home_insurance_monthly
-        prop_data["insurance_rate"] = insurance.insurance_rate
-        prop_data["property_tax_rate"] = insurance.property_tax_rate
-        prop_data["property_tax_monthly"] = insurance.property_tax_monthly
-        prop_data["estimated_monthly_payment"] = insurance.estimated_monthly_payment
-        for column in ['principal_and_interest_monthly', 'hoa_monthly', 'mortgage_insurance_monthly', 'mortgage_rate', 'loan_type', 'loan_term_years', 'loan_amount', 'down_payment', 'closing_cost', 'closing_cost_rate', 'due_at_close']:
+    insurance = result.insurance
+    if insurance:
+        for column in ("estimated_monthly_payment", "principal_and_interest_monthly", "property_tax_monthly",
+                       "hoa_monthly", "mortgage_insurance_monthly", "mortgage_rate", "loan_type", "loan_term_years",
+                       "loan_amount", "down_payment", "closing_cost", "closing_cost_rate", "due_at_close"):
             prop_data[column] = getattr(insurance, column)
-        prop_data["flood_insurance_quotes"] = (
-            [q.model_dump() for q in insurance.flood_insurance_quotes] if insurance.flood_insurance_quotes else None
-        )
-        prop_data["fire_insurance_quotes"] = (
-            [q.model_dump() for q in insurance.fire_insurance_quotes] if insurance.fire_insurance_quotes else None
-        )
+        for column in ("flood_insurance_quotes", "fire_insurance_quotes"):
+            quotes = getattr(insurance, column)
+            prop_data[column] = [q.model_dump() for q in quotes] if quotes else None
         if insurance.flood_insurance_requirement:
             prop_data["flood_insurance_requirement"] = insurance.flood_insurance_requirement
+        #: upstream's own columns, when extra_property_data didn't fill them
+        for column, value in (("monthly_home_insurance", insurance.home_insurance_monthly),
+                              ("insurance_rate", insurance.insurance_rate),
+                              ("property_tax_rate", insurance.property_tax_rate)):
+            if prop_data.get(column) is None:
+                prop_data[column] = value
 
-    if "market_stats" in extra_groups and result.market_stats:
-        market = result.market_stats
+    market = result.market_stats
+    if market:
         prop_data["estimated_rent"] = market.estimated_rent
         prop_data["estimated_rent_low"] = market.estimated_rent_low
         prop_data["estimated_rent_high"] = market.estimated_rent_high
-        _market_columns(
-            prop_data, "neighborhood", market.neighborhood,
-            ["median_rent_price", "median_listing_price", "median_sold_price",
-             "median_price_per_sqft", "median_days_on_market"],
-        )
-        _market_columns(
-            prop_data, "zip", market.zip_code,
-            ["median_rent_price", "median_listing_price", "median_sold_price"],
-        )
+        for prefix, stats, fields in (
+            ("neighborhood", market.neighborhood,
+             ("median_listing_price", "median_sold_price", "median_price_per_sqft", "median_days_on_market")),
+            ("zip", market.zip_code, ("median_listing_price", "median_sold_price")),
+        ):
+            if stats is not None:
+                for field in fields:
+                    prop_data[f"{prefix}_{field}"] = getattr(stats, field)
+
+    for aspect, feature in (result.nearby or {}).items():
+        prop_data[f"{aspect}_ft"] = feature.distance_ft
+        prop_data[f"{aspect}_name"] = feature.name
 
 
 def validate_input(listing_type: str | list[str] | None) -> None:
@@ -385,7 +410,7 @@ def validate_dates(date_from: str | None, date_to: str | None) -> None:
 
 
 def validate_limit(limit: int | None) -> None:
-    #: None = no limit; above 10,000 the search is split automatically (see RealtorScraper._search_past_cap)
+    #: fork: None = no limit; above 10,000 the search is split automatically (RealtorScraper._search_past_cap)
     if limit is not None and limit < 1:
         raise ValueError("Property limit must be at least 1 (or None for no limit).")
 
@@ -403,7 +428,7 @@ def validate_offset(offset: int, limit: int = 10000) -> None:
     if offset is not None and offset < 0:
         raise ValueError("Offset must be non-negative (>= 0).")
 
-    # offset pages within one search window of 10,000; past that the search is split automatically
+    # offset pages within one search window of 10,000; past that the search is split automatically (fork)
     if offset and (limit is None or offset + limit > 10000):
         raise ValueError(
             f"offset ({offset}) + limit ({limit}) goes past the API maximum of 10,000. "

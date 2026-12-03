@@ -1,10 +1,11 @@
 from __future__ import annotations
 from typing import Any, Union
 
-import requests
 import uuid
 from ...exceptions import AuthenticationError
 from .models import Property, ListingType, SiteName, SearchPropertyType, ReturnType
+from .http import HttpClient
+from .runtime import IN_PYODIDE
 import json
 from pydantic import BaseModel
 
@@ -45,7 +46,7 @@ class ScraperInput(BaseModel):
     foreclosure: bool | None = False
     extra_property_data: bool | None = True
     exclude_pending: bool | None = False
-    limit: int | None = 10000
+    limit: int | None = 10000  #: None = no limit (searches past 10,000 are split automatically)
     offset: int = 0
     return_type: ReturnType = ReturnType.pandas
 
@@ -77,26 +78,21 @@ class ScraperInput(BaseModel):
     # Pagination control
     parallel: bool = True
 
-    # Client-side MLS status filter (e.g. ["expired", "withdrawn"])
-    mls_status: list[str] | None = None
+    # Open house filtering (server-side)
+    open_house: bool | None = None
+    open_house_from: str | None = None
+    open_house_to: str | None = None
 
-    # Keyword / feature matching (see homeharvest.features)
+    # --- fork additions ---
+    mls_status: list[str] | None = None
     features: list[str] | None = None
     nearby: list[str] | None = None
     keywords: list[str] | None = None
     match_mode: str = "any"
-
-    # Opt-in detail enrichment (extra requests, batched)
-    include_property_history: bool = False
     include_environmental_risk: bool = False
     include_insurance: bool = False
     include_market_stats: bool = False
-
-    # Polite request handling
-    requests_per_second: float | None = 2.0
-    max_retries: int = 4
-
-    # OpenStreetMap proximity filters (see homeharvest.nearby)
+    requests_per_second: float | None = None
     near: Any = None
     far_from: Any = None
     overpass_url: str | None = None
@@ -111,12 +107,10 @@ class Scraper:
         self.listing_type = scraper_input.listing_type
         self.property_type = scraper_input.property_type
         self.proxy = scraper_input.proxy
-        self.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
+        #: one pooled client per search, shared by copies of this scraper and their threads
+        self.http = HttpClient(proxy=self.proxy)
 
         self.listing_type = scraper_input.listing_type
-        if isinstance(self.listing_type, list) and len(self.listing_type) == 1:
-            #: a one-element list behaves exactly like the single value (date filters need a single type)
-            self.listing_type = self.listing_type[0]
         self.radius = scraper_input.radius
         self.last_x_days = scraper_input.last_x_days
         self.mls_only = scraper_input.mls_only
@@ -125,7 +119,7 @@ class Scraper:
         self.date_from_precision = scraper_input.date_from_precision
         self.date_to_precision = scraper_input.date_to_precision
         self.foreclosure = scraper_input.foreclosure
-        self.extra_property_data = False  # TODO: temporarily disabled
+        self.extra_property_data = scraper_input.extra_property_data
         self.exclude_pending = scraper_input.exclude_pending
         self.limit = scraper_input.limit
         self.offset = scraper_input.offset
@@ -156,29 +150,25 @@ class Scraper:
         self.sort_by = scraper_input.sort_by
         self.sort_direction = scraper_input.sort_direction
 
-        # Pagination control
-        self.parallel = scraper_input.parallel
+        # Pagination control. Under Pyodide nothing runs in parallel (no threads), so use the
+        # sequential paths: they stop at the first failed page instead of sending the rest.
+        self.parallel = scraper_input.parallel and not IN_PYODIDE
 
-        # Client-side MLS status filter
+        # Open house filtering
+        self.open_house = scraper_input.open_house
+        self.open_house_from = scraper_input.open_house_from
+        self.open_house_to = scraper_input.open_house_to
+
+        # --- fork additions ---
         self.mls_status = scraper_input.mls_status
-
-        # Keyword / feature matching
         self.features = scraper_input.features
         self.nearby = scraper_input.nearby
         self.keywords = scraper_input.keywords
         self.match_mode = scraper_input.match_mode
-
-        # Opt-in detail enrichment
-        self.include_property_history = scraper_input.include_property_history
         self.include_environmental_risk = scraper_input.include_environmental_risk
         self.include_insurance = scraper_input.include_insurance
         self.include_market_stats = scraper_input.include_market_stats
-
-        # Polite request handling
         self.requests_per_second = scraper_input.requests_per_second
-        self.max_retries = scraper_input.max_retries
-
-        # OpenStreetMap proximity filters
         self.near = scraper_input.near
         self.far_from = scraper_input.far_from
         self.overpass_url = scraper_input.overpass_url
@@ -194,10 +184,10 @@ class Scraper:
     def get_access_token():
         device_id = str(uuid.uuid4()).upper()
 
-        response = requests.post(
+        client = HttpClient()
+        response = client.post(
             "https://graph.realtor.com/auth/token",
             headers={
-                "Host": "graph.realtor.com",
                 "Accept": "*/*",
                 "Content-Type": "Application/json",
                 "X-Client-ID": "rdc_mobile_native,iphone",
@@ -214,6 +204,7 @@ class Scraper:
                 }
             ),
         )
+        client.close()
 
         data = response.json()
 
