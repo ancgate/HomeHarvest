@@ -1,5 +1,40 @@
 # Changelog
 
+## Fork: features on top of 2.1.0 (unreleased)
+
+This fork (ancgate/HomeHarvest) adopts upstream 2.1.0 as its core (HTTP/2 client, retries and 429 handling,
+`extra_property_data`, open houses, Pyodide) and adds its features on top. Everything below is opt-in; a plain
+`scrape_property()` call behaves exactly like upstream 2.1.0.
+
+### Added
+- Feature / keyword / land-category matching: `features`, `nearby`, `keywords`, `match_mode`
+  (`cul_de_sac`, `likely_cul_de_sac` from Ct/Court/Cir/Cove street names, corner lot, pool, waterfront, ...).
+- Real distances from OpenStreetMap: `near`, `far_from`, `overpass_url`, `add_nearby()` (`<aspect>_ft` columns).
+- `limit=None`: searches past the 10,000-result cap split automatically by listing type, price and sold date.
+- `mls_status` filter (e.g. expired / withdrawn off-market listings).
+- Opt-in detail data in one batched request: `include_environmental_risk`, `include_insurance` (the full monthly
+  payment card) and `include_market_stats`.
+- `requests_per_second`: an extra steady rate limit shared per host (default None = off).
+- Maps (Leaflet/OpenStreetMap, Google Maps, KML, My Maps CSV, GeoJSON), location lists (states, counties, cities,
+  ZIP codes, place types), location roll-ups, mortgage simulation (`estimate_payment`, `simulate`, ...).
+- Listing tracking over time: `track()`, readers, `map_changes()` and the `homeharvest-track` command.
+
+### Changed when moving onto the 2.1.0 core
+- `include_property_history=True` is now a shortcut for upstream's `extra_property_data=True` (history, original
+  list price, buyer's agent, median rent, insurance/tax rates).
+- `requests_per_second` defaults to None instead of 2.0, and `max_retries` is gone: the core retries for you.
+- `BlockedError` and `RequestFailedError` are gone. Catch `AuthenticationError` (403), `RateLimitError` (429) and
+  `NetworkError` / `HTTPStatusError` instead. Failed `include_*` lookups warn with `HomeHarvestWarning`.
+- In `track()`, `include_property_history` comes with every search instead of only new/changed listings.
+- Python 3.11 or newer, as upstream.
+
+| Old fork column | Now (upstream name) |
+|---|---|
+| `home_insurance_monthly` | `monthly_home_insurance` |
+| `neighborhood_median_rent_price` | `neighborhood_median_rent` |
+| `zip_median_rent_price` | `zip_median_rent` |
+| `buyer_office_phones` | removed (upstream has `buyer_agent_phones`) |
+
 ## 2.1.0 (2026-11-23)
 
 HomeHarvest now runs in Cloudflare Python Workers (Pyodide), with the same `scrape_property()` call. On CPython nothing else changes, except one fix that changes results: `open_house_to` now includes its last day.

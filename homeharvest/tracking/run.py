@@ -140,8 +140,7 @@ def _enrich(properties, detail_flags: dict, scrape_kwargs: dict, location: str):
         return properties
     scraper = RealtorScraper(ScraperInput(
         location=location, listing_type=None, proxy=scrape_kwargs.get("proxy"),
-        requests_per_second=scrape_kwargs.get("requests_per_second", 2.0),
-        max_retries=scrape_kwargs.get("max_retries", 4), **detail_flags))
+        requests_per_second=scrape_kwargs.get("requests_per_second"), **detail_flags))
     return scraper._enrich_with_details(properties)
 
 

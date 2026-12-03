@@ -34,11 +34,13 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . pytest pytz
+          python -m pip install -e . pytest pytz openpyxl
       - name: Import check
         run: python -c "import homeharvest; print(homeharvest.__version__)"
       - name: Offline tests
         run: python -m pytest tests/test_unit.py -q
+      - name: Fork offline tests (features, maps, splitting, tracking, mortgage, ...)
+        run: python -m pytest tests -q --ignore=tests/test_realtor.py --ignore=tests/test_unit.py
 
   build:
     name: Build package
