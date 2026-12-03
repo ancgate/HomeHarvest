@@ -1,34 +1,43 @@
+from __future__ import annotations
+
 import warnings
-import pandas as pd
+from typing import TYPE_CHECKING
 from datetime import datetime, timedelta, date
 from .core.scrapers import ScraperInput
 from .utils import (
-    process_result, ordered_properties, get_columns, validate_input, validate_dates, validate_limit,
+    process_result, properties_to_dataframe, ordered_properties, validate_input, validate_dates, validate_limit,
     validate_offset, validate_datetime, validate_filters, validate_sort, validate_last_update_filters,
-    convert_to_datetime_string, extract_timedelta_hours, extract_timedelta_days, detect_precision_and_convert
+    convert_to_datetime_string, extract_timedelta_hours, extract_timedelta_days, detect_precision_and_convert,
+    _pandas,
 )
 from .core.scrapers.realtor import RealtorScraper
-from ._context import SEARCH_STATS
-from .features import FeatureMatcher, filter_properties, list_features, match_property, register_feature, FeatureDefinition
-from .maps import (
-    to_osm_map, to_google_maps, to_kml, to_google_my_maps_csv, to_geojson, export_map, generate_map,
-    cluster_properties,
-)
-from .nearby import add_nearby, list_aspects, normalize_proximity, nearby_columns
-from .mortgage import (
-    estimate_payment, simulate, amortization_schedule, estimate_from_listing, add_payment_estimates,
-    principal_and_interest, PaymentEstimate,
-)
-from .tracking import (
-    track, get_changes, get_history, get_listings, get_runs, export_changes, map_changes, TrackResult,
-)
-from .locations import (
-    get_states, get_state, get_counties, get_cities, get_zip_codes, get_location_hierarchy, aggregate_locations,
-    add_place_types,
-)
 from .core.scrapers.models import ListingType, SearchPropertyType, ReturnType, Property
-from .exceptions import AuthenticationError, BlockedError, NetworkError, RequestFailedError
+from .exceptions import (
+    InvalidListingType, InvalidDate, AuthenticationError, RateLimitError, HomeHarvestWarning,
+    NetworkError, HTTPStatusError,
+)
 from typing import Union, Optional, List
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+__version__ = "2.1.0"  #: keep in sync with pyproject.toml
+
+
+def _to_date_string(value, name: str) -> str | None:
+    """Accept date / datetime / 'YYYY-MM-DD' string and return 'YYYY-MM-DD'."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            pass
+    raise InvalidDate(f"Invalid {name}: {value!r}. Expected a date, datetime, or 'YYYY-MM-DD' string.")
 
 def scrape_property(
     location: str,
@@ -42,9 +51,9 @@ def scrape_property(
     date_from: datetime | date | str = None,
     date_to: datetime | date | str = None,
     foreclosure: bool = None,
-    extra_property_data: bool = True,
+    extra_property_data: bool = False,
     exclude_pending: bool = False,
-    limit: int | None = 10000,
+    limit: int = 10000,
     offset: int = 0,
     # New date/time filtering parameters
     past_hours: int | timedelta = None,
@@ -69,28 +78,14 @@ def scrape_property(
     sort_direction: str = "desc",
     # Pagination control
     parallel: bool = True,
-    # MLS status filter (e.g. expired / withdrawn listings)
-    mls_status: str | list[str] = None,
-    # Keyword / feature matching (client-side, on tags + feature details + description)
-    features: str | list[str] = None,
-    nearby: str | list[str] = None,
-    keywords: str | list[str] = None,
-    match_mode: str = "any",
-    # Opt-in extra data (each costs extra batched requests)
-    include_property_history: bool = False,
-    include_environmental_risk: bool = False,
-    include_insurance: bool = False,
-    include_market_stats: bool = False,
-    # Polite request handling
-    requests_per_second: float | None = 2.0,
-    max_retries: int = 4,
-    # Real distances to OpenStreetMap features
-    near: dict | list | str = None,
-    far_from: dict | list | str = None,
-    overpass_url: str = None,
+    # Open houses
+    open_house: bool = None,
+    open_house_from: datetime | date | str = None,
+    open_house_to: datetime | date | str = None,
 ) -> Union[pd.DataFrame, list[dict], list[Property]]:
     """
-    Scrape properties from Realtor.com based on a given location and listing type.
+    Get US property data (for sale, sold, pending, rentals, open houses, agent contacts)
+    for a location.
 
     :param location: Location to search (e.g. "Dallas, TX", "85281", "2530 Al Lipscomb Way")
     :param listing_type: Listing Type - can be a string, list of strings, or None.
@@ -102,9 +97,12 @@ def scrape_property(
     :param mls_only: If set, fetches only listings with MLS IDs.
     :param proxy: Proxy to use for scraping
     :param past_days: Get properties sold or listed (dependent on your listing_type) in the last _ days.
-        - PENDING: Filters by pending_date. Contingent properties without pending_date are included.
+        - PENDING: Filters by pending_date (contingent listings without one: last_status_change_date), client-side.
         - SOLD: Filters by sold_date (when property was sold)
         - FOR_SALE/FOR_RENT: Filters by list_date (when property was listed)
+        - None or a list: each type is searched with its own date field and the results are merged
+          (deduped on property_id). With listing_type=None this covers for_sale, for_rent, sold and pending
+          (off_market has no date to filter on, so it is left out).
     :param date_from, date_to: Get properties sold or listed (dependent on your listing_type) between these dates.
         Accepts multiple formats for flexible precision:
         - Date strings: "2025-01-20" (day-level precision)
@@ -115,12 +113,11 @@ def scrape_property(
         Timezone handling: Naive datetimes are treated as local time and automatically converted to UTC.
         Timezone-aware datetimes are converted to UTC. For best results, use timezone-aware datetimes.
     :param foreclosure: If set, fetches only foreclosure listings.
-    :param extra_property_data: Increases requests by O(n). If set, this fetches additional property data (e.g. agent, broker, property evaluations etc.)
+    :param extra_property_data: Default False. Set True to add schools, tax history, assessed value,
+        price history, original list price, buyer's agent (sold homes), median rent (neighborhood / zip),
+        and insurance / property tax rates. Costs one extra request per 20 properties (slower).
     :param exclude_pending: If true, this excludes pending or contingent properties from the results, unless listing type is pending.
-    :param limit: Limit the number of results returned (default 10,000). Realtor.com returns at most 10,000
-        results per search; with limit=None (or a larger limit) the search is split automatically by listing
-        type, then price bands (for sale / for rent / pending) or sold-date ranges (sold) until every piece
-        fits. Off-market searches can't be split and stop at 10,000 (with a warning).
+    :param limit: Limit the number of results returned. Maximum is 10,000.
     :param offset: Starting position for pagination within the 10k limit (offset + limit cannot exceed 10,000). Use with limit to fetch results in chunks (e.g., offset=200, limit=200 fetches results 200-399). Should be a multiple of 200 (page size) for optimal performance. Default is 0. Note: Cannot be used to bypass the 10k API limit - use date ranges (date_from/date_to) to narrow searches and fetch more data.
 
     New parameters:
@@ -139,54 +136,12 @@ def scrape_property(
     :param year_built_min, year_built_max: Filter by year built
     :param sort_by: Sort results by field (list_date, sold_date, list_price, sqft, beds, baths, last_update_date)
     :param sort_direction: Sort direction (asc, desc)
-    :param parallel: Controls pagination strategy. True (default) = fetch all pages in parallel for maximum speed.
+    :param open_house: If True, only return listings with an upcoming open house (from today on).
+    :param open_house_from, open_house_to: Only return listings with an open house in this date window
+        (dates, datetimes, or 'YYYY-MM-DD'). Either one implies open_house=True.
+    :param parallel: Controls pagination strategy. True (default) = fetch pages concurrently (up to 4 at a time).
         False = fetch pages sequentially with early termination checks (useful for rate limiting or narrow time windows).
         Sequential mode will stop paginating as soon as time-based filters indicate no more matches are possible.
-    :param mls_status: Keep only listings whose MLS status contains one of these values (case-insensitive),
-        e.g. mls_status=["expired", "withdrawn", "cancel"] with listing_type="off_market" to look for expired listings.
-
-    Keyword / feature matching (see homeharvest.list_features() for the catalog):
-    :param features: Named listing features, e.g. ["cul_de_sac", "corner_lot", "pool"]. Matched against the
-        listing's tags, feature details and description. Use "likely_cul_de_sac" to also include streets whose
-        suffix usually means a cul-de-sac (Ct, Court, Cir, Cove).
-    :param nearby: Land / surroundings categories: farms_and_ranches, hunting, timberland, undeveloped,
-        recreational, commercial, horse, homesite, house, lakefront, riverfront, oceanfront, waterfront
-        (waterfront = lakefront, riverfront, oceanfront or canal front). Pair with property_type=["land", "farm"].
-    :param keywords: Free-text keywords, e.g. ["cul de sac", "seawall"]. Punctuation/spacing tolerant.
-    :param match_mode: "any" (default) keeps listings matching at least one term of each group given
-        (features, nearby, keywords); "all" requires every term. Groups are combined with AND, e.g.
-        features=["cul_de_sac"], nearby=["lakefront", "riverfront"] = cul-de-sac AND (lake OR river).
-        Matching listings get matched_features, matched_keywords and feature_evidence (why it matched) columns.
-        Note: matching is client-side, so it filters the (up to `limit`) listings returned by the search.
-
-    Opt-in extra data (False by default; each adds batched requests for the returned properties):
-    :param include_property_history: Listing/sale history (date, event, price, price change, source), the
-        original list price of the current listing, the most recent price change, and buyer agent details.
-    :param include_environmental_risk: First Street flood, wildfire, heat, wind and air-quality risk factors
-        (score 1-10 + severity + trend), FEMA flood zone, flood-insurance requirement and noise score.
-    :param include_insurance: Homeowner's insurance monthly estimate, insurance/property-tax rates, estimated
-        monthly payment, and flood/fire insurance quotes.
-    :param include_market_stats: Realtor.com rent estimate plus neighborhood and ZIP medians
-        (median rent, listing price, sold price, price per sqft, days on market).
-
-    Real distances to OpenStreetMap features (see homeharvest.list_aspects()):
-    :param near: Keep listings within a distance of each aspect, e.g. {"cul_de_sac": "300 ft", "water": "0.5 mi"}.
-        A list uses each aspect's default radius. Aspects: cul_de_sac, dead_end, road, paved_road, dirt_road,
-        major_road, freeway, water, lake, river, canal, coastline, beach, wetland, park, protected_area, forest,
-        golf_course, school, hospital, fire_station, grocery, gas_station, town, airport, railroad, power_line,
-        substation, cell_tower, landfill, industrial, cemetery, boat_ramp, marina, or a raw OSM tag such as
-        "leisure=marina". Numbers are feet; strings may use ft, mi, m, km, yd.
-    :param far_from: Keep listings with no such feature within the distance, e.g. {"power_line": "500 ft"}.
-        Adds <aspect>_ft and <aspect>_name columns. Runs after the other filters (and after `limit`), using
-        the public Overpass API (cached for 7 days); listings without coordinates are dropped.
-    :param overpass_url: Another Overpass endpoint (also via the HOMEHARVEST_OVERPASS_URL env var).
-
-    Polite request handling:
-    :param requests_per_second: Shared rate limit for all requests to Realtor.com in this process
-        (default 2.0, with +/-20% jitter). None or 0 disables it.
-    :param max_retries: Attempts per request for HTTP 403/429/5xx and bot-challenge answers, with
-        exponential backoff (honors Retry-After). After 10 consecutive failures BlockedError is raised;
-        network outages are waited out for 3 minutes before NetworkError.
 
     Note: past_days and past_hours also accept timedelta objects for more Pythonic usage.
     """
@@ -198,19 +153,8 @@ def scrape_property(
         price_min, price_max, lot_sqft_min, lot_sqft_max, year_built_min, year_built_max
     )
     validate_sort(sort_by, sort_direction)
-
-    if isinstance(mls_status, str):
-        mls_status = [mls_status]
-    if requests_per_second is not None and requests_per_second < 0:
-        raise ValueError("requests_per_second must be positive, or None/0 to disable the rate limit.")
-    if max_retries < 1:
-        raise ValueError("max_retries must be at least 1.")
-
-    #: validate feature keys / match mode up front (raises ValueError with suggestions)
-    feature_matcher = FeatureMatcher(features=features, nearby=nearby, keywords=keywords, match_mode=match_mode)
-    near_spec = normalize_proximity(near, "near")
-    far_spec = normalize_proximity(far_from, "far_from")
-    proximity_columns = nearby_columns({**near_spec, **far_spec})
+    if return_type.lower() == ReturnType.pandas.value:
+        _pandas()  #: fail before searching if pandas isn't installed (it's optional under Pyodide)
 
     # Validate new last_update_date filtering parameters
     validate_last_update_filters(
@@ -233,6 +177,11 @@ def scrape_property(
     # Validate converted dates
     validate_dates(converted_date_from, converted_date_to)
 
+    converted_open_house_from = _to_date_string(open_house_from, "open_house_from")
+    converted_open_house_to = _to_date_string(open_house_to, "open_house_to")
+    if converted_open_house_from and converted_open_house_to and converted_open_house_to < converted_open_house_from:
+        raise InvalidDate(f"open_house_to ('{open_house_to}') must be after open_house_from ('{open_house_from}').")
+
     # Convert datetime/timedelta objects to appropriate formats
     converted_past_days = extract_timedelta_days(past_days)
     converted_past_hours = extract_timedelta_hours(past_hours)
@@ -245,9 +194,8 @@ def scrape_property(
         if not sort_direction:
             sort_direction = "desc"  # Most recent first
 
-    # Auto-apply optimal sort for PENDING listings with date filters
-    # PENDING API filtering is broken, so we rely on client-side filtering
-    # Sorting by pending_date ensures efficient pagination with early termination
+    # PENDING listings with date filters: the API can't filter or sort on pending_date,
+    # so results are filtered and sorted (most recent first) client-side
     elif (converted_listing_type == ListingType.PENDING and
           (converted_past_days or converted_past_hours or converted_date_from) and
           not sort_by):
@@ -296,50 +244,25 @@ def scrape_property(
         sort_direction=sort_direction,
         # Pagination control
         parallel=parallel,
-        mls_status=mls_status,
-        include_property_history=include_property_history,
-        include_environmental_risk=include_environmental_risk,
-        features=feature_matcher.features or None,
-        nearby=feature_matcher.nearby or None,
-        keywords=feature_matcher.keywords or None,
-        match_mode=match_mode,
-        include_insurance=include_insurance,
-        include_market_stats=include_market_stats,
-        requests_per_second=requests_per_second,
-        max_retries=max_retries,
-        near=near,
-        far_from=far_from,
-        overpass_url=overpass_url,
+        # Open houses
+        open_house=open_house,
+        open_house_from=converted_open_house_from,
+        open_house_to=converted_open_house_to,
     )
 
     site = RealtorScraper(scraper_input)
     results = site.search()
-    if (stats_sink := SEARCH_STATS.get()) is not None:
-        stats_sink.update(site.stats)
 
     if scraper_input.return_type != ReturnType.pandas:
         return results
 
-    extra_groups = [
-        group for group, enabled in (
-            ("features", feature_matcher.active),
-            ("property_history", include_property_history),
-            ("environmental_risk", include_environmental_risk),
-            ("insurance", include_insurance),
-            ("market_stats", include_market_stats),
-        ) if enabled
-    ]
-    columns = get_columns(extra_groups, proximity_columns)
+    properties_df = properties_to_dataframe(results)
+    if properties_df.empty:
+        return properties_df
 
-    properties_dfs = [
-        df for result in results if not (df := process_result(result, extra_groups, proximity_columns)).empty
-    ]
-    if not properties_dfs:
-        return pd.DataFrame()
+    import pandas as pd  #: already imported by properties_to_dataframe
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=FutureWarning)
 
-        return pd.concat(properties_dfs, ignore_index=True, axis=0)[columns].replace(
-            {"None": pd.NA, None: pd.NA, "": pd.NA}
-        )
+        return properties_df.replace({"None": pd.NA, None: pd.NA, "": pd.NA})

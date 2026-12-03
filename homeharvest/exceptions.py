@@ -7,32 +7,35 @@ class InvalidDate(Exception):
 
 
 class AuthenticationError(Exception):
-    """Raised when there is an issue with the authentication process."""
+    """Raised when there is an issue with the authentication process (e.g. a 403 Forbidden)."""
     def __init__(self, *args, response):
         super().__init__(*args)
 
         self.response = response
 
 
-class BlockedError(AuthenticationError):
-    """Raised after too many consecutive failed requests: the site is most likely blocking us.
-
-    Subclass of AuthenticationError so existing ``except AuthenticationError`` handlers still work.
-    Wait a while, lower ``requests_per_second`` or use a proxy.
-    """
-
-
-class NetworkError(Exception):
-    """Raised when the network stayed unreachable for longer than the grace period."""
-
-
-class RequestFailedError(Exception):
-    """Raised when a request still fails after all retries (HTTP 5xx/429, bad response...)."""
-
+class RateLimitError(Exception):
+    """Raised when the data source keeps answering 429 Too Many Requests after all retries."""
     def __init__(self, *args, response=None):
         super().__init__(*args)
+
         self.response = response
 
 
-class OverpassError(RuntimeError):
-    """Raised when the OpenStreetMap Overpass API keeps failing (overloaded, timeouts...)."""
+class HomeHarvestWarning(UserWarning):
+    """Warning emitted when results are incomplete (a page or extra details could not be fetched)."""
+
+
+class NetworkError(OSError):
+    """Raised when a request could not be completed (connection, timeout, proxy or protocol error).
+
+    Subclasses OSError, like the requests exceptions HomeHarvest raised before 0.9.1.
+    """
+    def __init__(self, *args, response=None):
+        super().__init__(*args)
+
+        self.response = response
+
+
+class HTTPStatusError(NetworkError):
+    """Raised when the data source keeps answering with a server error (5xx) after all retries."""

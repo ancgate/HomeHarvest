@@ -174,10 +174,10 @@ class Advertisers(BaseModel):
     builder: Builder | None = None
     office: Office | None = None
 
-    # Buyer side of the transaction (mostly populated for sold listings)
-    buyer_agent: Agent | None = Field(None, description="Agent that represented the buyer")
-    buyer_broker: Broker | None = Field(None, description="Broker that represented the buyer")
-    buyer_office: Office | None = Field(None, description="Office that represented the buyer")
+    # Buyer side (usually only present on sold listings, requires extra_property_data)
+    buyer_agent: Agent | None = Field(None, description="Buyer's agent on a sold listing")
+    buyer_broker: Broker | None = None
+    buyer_office: Office | None = None
 
 
 class Property(BaseModel):
@@ -223,7 +223,22 @@ class Property(BaseModel):
     tax_history: list[TaxHistory] | None = None
 
     advertisers: Advertisers | None = None
-    
+
+    # Price changes
+    last_price_change_amount: int | None = Field(None, description="Amount of the most recent price change (negative = price cut)")
+    last_price_change_date: datetime | None = None
+    price_reduced_amount: int | None = Field(None, description="Amount of the most recent price reduction")
+    previous_list_price: int | None = Field(None, description="List price before the most recent price change")
+    original_list_price: int | None = Field(None, description="Price when the current listing first went live (from property history, requires extra_property_data)")
+    property_history: list[PropertyHistoryEvent] | None = Field(None, description="Listing / sale / price change events (requires extra_property_data)")
+
+    # Area and cost estimates (require extra_property_data)
+    neighborhood_median_rent: int | None = Field(None, description="Median rent in the home's neighborhood")
+    zip_median_rent: int | None = Field(None, description="Median rent in the home's zip code")
+    insurance_rate: float | None = Field(None, description="Estimated yearly home insurance as a fraction of price (e.g. 0.0099)")
+    property_tax_rate: float | None = Field(None, description="Estimated yearly property tax as a fraction of price")
+    monthly_home_insurance: int | None = Field(None, description="Estimated monthly home insurance cost")
+
     # Additional fields from GraphQL that aren't currently parsed
     mls_status: str | None = None
     last_sold_price: int | None = None
@@ -244,116 +259,8 @@ class Property(BaseModel):
     photos: list[dict] | None = None  # Keep as dict for photo structure
     flags: HomeFlags | None = Field(None, description="Home flags for Listing/Property")
 
-    # Keyword / feature matching (populated when features, nearby or keywords filters are used)
-    matched_features: list[str] | None = Field(None, description="Catalog features (e.g. cul_de_sac, lakefront) this listing matched")
-    matched_keywords: list[str] | None = Field(None, description="Free-text keywords this listing matched")
-    feature_evidence: dict[str, str] | None = Field(None, description="Why each feature/keyword matched (tag, description snippet, street, ...)")
-
-    # Opt-in enrichment (each requires its include_* flag on scrape_property)
-    property_history: list[PropertyHistoryEvent] | None = Field(None, description="Listing/sale history (include_property_history=True)")
-    original_list_price: int | None = Field(None, description="Price when the current listing was first listed (include_property_history=True)")
-    last_price_change_amount: int | None = Field(None, description="Most recent price change, negative for a reduction (include_property_history=True)")
-    last_price_change_date: datetime | None = Field(None, description="Date of the most recent price change (include_property_history=True)")
-    environmental_risk: EnvironmentalRisk | None = Field(None, description="Flood, fire, heat, wind, air and noise risk (include_environmental_risk=True)")
-    insurance: InsuranceInfo | None = Field(None, description="Homeowner's insurance estimate and flood/fire quotes (include_insurance=True)")
-    market_stats: MarketStats | None = Field(None, description="Rent estimate and neighborhood/ZIP medians (include_market_stats=True)")
-    nearby: dict[str, NearbyFeature] | None = Field(None, description="Nearest OpenStreetMap feature per aspect (near / far_from / add_nearby)")
-
 
 # Specialized models for GraphQL types
-
-class NearbyFeature(BaseModel):
-    distance_ft: int | None = Field(None, description="Distance in feet to the nearest feature; None if none within the search radius")
-    name: str | None = Field(None, description="OSM name (or ref) of the feature")
-    osm_type: str | None = None
-    osm_id: int | None = None
-    osm_url: str | None = None
-
-
-class PropertyHistoryEvent(BaseModel):
-    date: datetime | None = None
-    event_name: str | None = Field(None, description="e.g. Listed, Price Changed, Sold, Pending, Listing Removed")
-    price: int | None = None
-    price_change: int | None = None
-    price_sqft: float | None = None
-    source_name: str | None = None
-    source_listing_id: str | None = None
-    status: str | None = None
-
-
-class RiskFactor(BaseModel):
-    score: int | None = Field(None, description="Risk factor score (First Street: 1 minimal .. 10 extreme)")
-    severity: str | None = Field(None, description="Human readable severity, e.g. Minimal, Moderate, Major, Severe, Extreme")
-    trend: str | None = None
-    report_url: str | None = Field(None, description="Link to the full risk report")
-
-
-class FloodRisk(RiskFactor):
-    fema_zone: list[str] | None = Field(None, description="FEMA flood zone(s)")
-    insurance_requirement: str | None = Field(None, description="Whether flood insurance is required/recommended")
-    environmental_risk: int | None = None
-
-
-class EnvironmentalRisk(BaseModel):
-    flood: FloodRisk | None = None
-    fire: RiskFactor | None = None
-    heat: RiskFactor | None = None
-    wind: RiskFactor | None = None
-    air: RiskFactor | None = None
-    noise_score: float | None = None
-    noise_categories: list[dict] | None = None
-
-
-class InsuranceQuote(BaseModel):
-    provider_name: str | None = None
-    provider_url: str | None = None
-    price: float | None = None
-    min_price: float | None = None
-    max_price: float | None = None
-    home_coverage: float | None = None
-    contents_coverage: float | None = None
-    expires: datetime | None = None
-
-
-class InsuranceInfo(BaseModel):
-    home_insurance_monthly: int | None = Field(None, description="Estimated monthly homeowner's insurance")
-    insurance_rate: float | None = Field(None, description="Annual homeowner's insurance rate used by Realtor.com (fraction of price)")
-    property_tax_rate: float | None = None
-    property_tax_monthly: int | None = None
-    hoa_monthly: int | None = None
-    mortgage_insurance_monthly: int | None = None
-    principal_and_interest_monthly: int | None = None
-    estimated_monthly_payment: int | None = Field(None, description="Total estimated monthly ownership cost")
-    mortgage_rate: float | None = Field(None, description="Interest rate used for the estimate (as Realtor.com reports it)")
-    loan_type: str | None = Field(None, description="e.g. 30-year fixed")
-    loan_term_years: int | None = None
-    loan_amount: int | None = None
-    down_payment: int | None = None
-    closing_cost: int | None = None
-    closing_cost_rate: str | None = Field(None, description="Closing cost rate as Realtor.com reports it")
-    due_at_close: int | None = Field(None, description="Total due at close (down payment + closing costs)")
-    total_payment: int | None = Field(None, description="Realtor.com's total_payment for the estimate")
-    average_rates: list[dict] | None = Field(None, description="Average rates by loan type: [{rate, loan_type, term, ...}]")
-    flood_insurance_requirement: str | None = None
-    flood_insurance_quotes: list[InsuranceQuote] | None = None
-    fire_insurance_quotes: list[InsuranceQuote] | None = None
-
-
-class HousingMarketStats(BaseModel):
-    median_rent_price: float | None = None
-    median_listing_price: float | None = None
-    median_sold_price: float | None = None
-    median_price_per_sqft: float | None = None
-    median_days_on_market: float | None = None
-
-
-class MarketStats(BaseModel):
-    estimated_rent: int | None = Field(None, description="Realtor.com rent estimate for this property")
-    estimated_rent_low: int | None = None
-    estimated_rent_high: int | None = None
-    neighborhood_name: str | None = None
-    neighborhood: HousingMarketStats | None = Field(None, description="Neighborhood medians (what the listing page shows)")
-    zip_code: HousingMarketStats | None = Field(None, description="ZIP code medians")
 
 class HomeMonthlyFee(BaseModel):
     description: str | None = None
@@ -412,6 +319,15 @@ class PopularityPeriod(BaseModel):
 
 class Popularity(BaseModel):
     periods: list[PopularityPeriod] | None = None
+
+
+class PropertyHistoryEvent(BaseModel):
+    date: datetime | None = None
+    event_name: str | None = None
+    price: int | None = None
+    price_change: int | None = None
+    source_name: str | None = None
+    source_listing_id: str | None = None
 
 
 class Assessment(BaseModel):
